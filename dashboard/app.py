@@ -1693,7 +1693,11 @@ async def post_fetch_real_fma_log(hostname: str, user: dict = Depends(get_curren
             "'D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMachingSvc\\fma.log',"
             "'C:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log');"
             "$p = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1;"
-            "if ($p) { Get-Content $p -Tail 200 -Encoding UTF8 } else { Write-Output 'FMA_LOG_NOT_FOUND' }"
+            "if ($p) {"
+            "  $tail = Get-Content $p -Tail 150 -Encoding UTF8;"
+            "  $dets = Get-Content $p -Encoding UTF8 | Select-String -Pattern 'NEW DETECTION' | Select-Object -Last 30 | ForEach-Object { $_.Line };"
+            "  @($dets; $tail) | Select-Object -Unique"
+            "} else { Write-Output 'FMA_LOG_NOT_FOUND' }"
         )
 
         # 1. Enfileira comando no Firestore para o agente físico (DNA.MonitorServiceSVC) consumir

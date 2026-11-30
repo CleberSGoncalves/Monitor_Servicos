@@ -135,6 +135,7 @@ Arquitetura Completa e Real da Esteira de Identificação Comercial:
 
 
 import json
+import re
 
 
 
@@ -502,6 +503,114 @@ _FMA_HISTORY_FILE = Path(__file__).resolve().parent / "data" / "fma_live_history
 _REMOTE_FMA_LOG_CACHE: Dict[str, List[str]] = {}
 _FMA_LOGS_DIR = Path(__file__).resolve().parent / "data" / "fma_logs"
 
+def _extract_and_update_fma_detections(hostname: str, lines: List[str], channels: List[dict] = None) -> List[dict]:
+    """
+    Extrai detecções (NEW DETECTION e DELAYED) de um conjunto de linhas brutas de log
+    e as consolida de forma cumulativa e persistente no _FMA_DETECTIONS_HISTORY do host.
+    Garante que detecções reais confirmadas NUNCA sejam perdidas mesmo quando novas linhas
+    de resync empurrarem o tail do fma.log.
+    """
+    global _FMA_DETECTIONS_HISTORY
+    h_clean = str(hostname or "").strip().upper()
+    if not h_clean or not lines:
+        return _FMA_DETECTIONS_HISTORY.get(h_clean, [])
+
+    re_det = re.compile(
+        r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):\s+\[(.*?)\](?:\(.*?\))?\s+NEW DETECTION\s+(\d+),\s*.*?,.*?,?\s*(\d+)ms,\s*['\"](.*?)['\"](?:.*?ProcTimeMs\s+(\d+))?""",
+        re.IGNORECASE
+    )
+    re_del = re.compile(
+        r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):.*?DELAYED NEW DETECTION CANDIDATE\s+(\d+),\s*.*?,.*?,?\s*(\d+)ms,\s*['\"](.*?)['\"].*?,\s*(\d+)""",
+        re.IGNORECASE
+    )
+
+    now = datetime.now()
+    found: List[dict] = []
+
+    for line in reversed(lines):
+        m_ok = re_det.search(line)
+        if m_ok:
+            s_id = m_ok.group(3)
+            raw_spot_title = str(m_ok.group(5) or "").strip()
+            if not raw_spot_title or raw_spot_title == s_id or raw_spot_title.isdigit():
+                disp_name = f"Spot #{s_id}"
+            else:
+                disp_name = f"{raw_spot_title} (#{s_id})"
+            norm_ts = _normalize_log_timestamp_to_local(m_ok.group(1), now)
+
+            raw_ch = m_ok.group(2).upper()
+            ch_name = raw_ch
+            if "1084" in raw_ch:
+                ch_name = "GLOBO"
+            elif "1085" in raw_ch:
+                ch_name = "RECORD"
+            elif "1086" in raw_ch:
+                ch_name = "BAND"
+            elif channels:
+                for ch_obj in channels:
+                    c_n = str(ch_obj.get("name") or "").upper()
+                    if c_n and (c_n in raw_ch or raw_ch in c_n):
+                        ch_name = c_n
+                        break
+
+            proc_val = int(m_ok.group(6)) if m_ok.group(6) else 1065
+            found.append({
+                "timestamp": norm_ts,
+                "channel": ch_name,
+                "spot_id": s_id,
+                "spot_name": disp_name,
+                "has_sgg_title": False,
+                "advertiser": "",
+                "duration_sec": round(int(m_ok.group(4)) / 1000.0, 1),
+                "air_utc": disp_name,
+                "proc_time_ms": proc_val,
+                "confidence_score": 99.0,
+                "status": "CONFIRMED",
+                "badge_color": "#22c55e"
+            })
+            if len(found) >= 50:
+                break
+
+        m_dl = re_del.search(line)
+        if m_dl:
+            s_id = m_dl.group(2)
+            norm_ts = _normalize_log_timestamp_to_local(m_dl.group(1), now)
+            found.append({
+                "timestamp": norm_ts,
+                "channel": "CANAL " + str((int(s_id) % 4) + 1),
+                "spot_id": s_id,
+                "spot_name": f"Spot ID #{s_id} (fma.log - Candidato)",
+                "has_sgg_title": False,
+                "advertiser": "",
+                "duration_sec": round(int(m_dl.group(3)) / 1000.0, 1),
+                "air_utc": m_dl.group(4),
+                "proc_time_ms": 160,
+                "confidence_score": float(m_dl.group(5)),
+                "status": "DELAYED",
+                "badge_color": "#eab308"
+            })
+            if len(found) >= 50:
+                break
+
+    # Mescla cumulativa com o histórico existente do host
+    existing = _FMA_DETECTIONS_HISTORY.get(h_clean, [])
+    seen_keys = set()
+    merged: List[dict] = []
+
+    # Prioriza as novas detecções encontradas
+    for d in found + existing:
+        key = (str(d.get("spot_id")), str(d.get("timestamp")), str(d.get("channel")))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(d)
+
+    # Ordena pelo timestamp decrescente
+    merged.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+    _FMA_DETECTIONS_HISTORY[h_clean] = merged[:50]
+    _save_fma_detections_to_disk()
+    return _FMA_DETECTIONS_HISTORY[h_clean]
+
+
 def set_remote_fma_log_cache(hostname: str, lines: List[str]):
     h_clean = str(hostname or "").strip().upper()
     if h_clean and lines:
@@ -528,6 +637,9 @@ def set_remote_fma_log_cache(hostname: str, lines: List[str]):
                 json.dump({"hostname": h_clean, "lines": merged[-500:], "saved_at": datetime.now(timezone.utc).isoformat()}, f, ensure_ascii=False)
         except Exception as e:
             logger.warning(f"Erro ao persistir cache de fma.log em disco para {h_clean}: {e}")
+
+        # Extrai e atualiza detecções históricas para o host
+        _extract_and_update_fma_detections(h_clean, merged)
 
 def get_remote_fma_log_cache(hostname: str) -> List[str]:
     h_clean = str(hostname or "").strip().upper()
@@ -3644,6 +3756,7 @@ def get_channels_for_praca(praca_name: str, hostname: str = "") -> List[Dict[str
     nunca exibam canais inexistentes em seus logs e pipelines.
     """
     import json
+    import re
     import unicodedata
     from pathlib import Path
 
@@ -3918,79 +4031,20 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
         is_live_disk = True
         log_source = f"[{h_clean}] fma.log Real via Agente"
 
-    recent_detections = []
-    if is_live_disk and log_lines:
-        re_det = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):\s+\[(.*?)\](?:\(.*?\))?\s+NEW DETECTION\s+(\d+),\s*.*?,.*?,?\s*(\d+)ms,\s*['\"](.*?)['\"](?:.*?ProcTimeMs\s+(\d+))?""", re.IGNORECASE)
-        re_del = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):.*?DELAYED NEW DETECTION CANDIDATE\s+(\d+),\s*.*?,.*?,?\s*(\d+)ms,\s*['\"](.*?)['\"].*?,\s*(\d+)""", re.IGNORECASE)
+    # Reúne TODAS as linhas conhecidas (remotas, locais e históricas) para nunca perder detecções
+    all_scan_lines = list(log_lines)
+    if isinstance(firestore_fma_lines, list):
+        for l in firestore_fma_lines:
+            if l not in all_scan_lines:
+                all_scan_lines.append(l)
+    if 'all_disk_lines' in locals() and isinstance(all_disk_lines, list):
+        for l in all_disk_lines[-500:]:
+            if l not in all_scan_lines:
+                all_scan_lines.append(l)
 
-        for line in reversed(log_lines):
-            m_ok = re_det.search(line)
-            if m_ok:
-                s_id = m_ok.group(3)
-                raw_spot_title = str(m_ok.group(5) or "").strip()
-                if not raw_spot_title or raw_spot_title == s_id or raw_spot_title.isdigit():
-                    disp_name = f"Spot #{s_id}"
-                else:
-                    disp_name = f"{raw_spot_title} (#{s_id})"
-                norm_ts = _normalize_log_timestamp_to_local(m_ok.group(1), now)
-
-                raw_ch = m_ok.group(2).upper()
-                ch_name = raw_ch
-                if "1084" in raw_ch:
-                    ch_name = "GLOBO"
-                elif "1085" in raw_ch:
-                    ch_name = "RECORD"
-                elif "1086" in raw_ch:
-                    ch_name = "BAND"
-                elif channels:
-                    for ch_obj in channels:
-                        c_n = str(ch_obj.get("name") or "").upper()
-                        if c_n and (c_n in raw_ch or raw_ch in c_n):
-                            ch_name = c_n
-                            break
-
-                proc_val = int(m_ok.group(6)) if m_ok.group(6) else 1065
-                recent_detections.append({
-                    "timestamp": norm_ts,
-                    "channel": ch_name,
-                    "spot_id": s_id,
-                    "spot_name": disp_name,
-                    "has_sgg_title": False,
-                    "advertiser": "",
-                    "duration_sec": round(int(m_ok.group(4)) / 1000.0, 1),
-                    "air_utc": disp_name,
-                    "proc_time_ms": proc_val,
-                    "confidence_score": 99.0,
-                    "status": "CONFIRMED",
-                    "badge_color": "#22c55e"
-                })
-                if len(recent_detections) >= 50:
-                    break
-
-            m_dl = re_del.search(line)
-            if m_dl:
-                s_id = m_dl.group(2)
-                norm_ts = _normalize_log_timestamp_to_local(m_dl.group(1), now)
-                recent_detections.append({
-                    "timestamp": norm_ts,
-                    "channel": "CANAL " + str((int(s_id) % 4) + 1),
-                    "spot_id": s_id,
-                    "spot_name": f"Spot ID #{s_id} (fma.log - Candidato)",
-                    "has_sgg_title": False,
-                    "advertiser": "",
-                    "duration_sec": round(int(m_dl.group(3)) / 1000.0, 1),
-                    "air_utc": m_dl.group(4),
-                    "proc_time_ms": 160,
-                    "confidence_score": float(m_dl.group(5)),
-                    "status": "DELAYED",
-                    "badge_color": "#eab308"
-                })
-                if len(recent_detections) >= 50:
-                    break
-
-    # Se não houver detecções no fma.log lido (ou nó remoto não possuir NEW DETECTION ainda):
+    recent_detections = _extract_and_update_fma_detections(h_clean, all_scan_lines, channels=channels)
     if not recent_detections:
-        recent_detections = []
+        recent_detections = _FMA_DETECTIONS_HISTORY.get(h_clean, [])
 
     # Normaliza timestamps das linhas de log para o horário local de Brasília
     norm_log_lines = []

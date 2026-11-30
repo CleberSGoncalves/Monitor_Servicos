@@ -250,13 +250,15 @@ async function refreshFmaLiveData(isBackground = false) {
 
         fmaLiveCurrentPraca = data.praca || fmaLiveCurrentPraca;
         if (subEl) {
-            subEl.textContent = `Praça: ${fmaLiveCurrentPraca} (CS01) • Origem: ${data.log_source} • Timestamp: ${data.timestamp}`;
+            const nowTimeStr = new Date().toLocaleTimeString('pt-BR');
+            subEl.innerHTML = `Praça: <b>${escapeHtml(fmaLiveCurrentPraca)}</b> (CS01) • Origem: ${escapeHtml(data.log_source)} • <span style="display:inline-flex;align-items:center;gap:4px;color:#38bdf8;"><span>🔄</span> Polling ativo (${nowTimeStr})</span>`;
         }
         if (footerEl) {
             const ramVal = (data.engine_performance && data.engine_performance.ram_working_set_mb != null) ? data.engine_performance.ram_working_set_mb : 0;
             const fingersVal = (data.engine_performance && data.engine_performance.num_fingers != null) ? Number(data.engine_performance.num_fingers).toLocaleString('pt-BR') : 'N/A';
             const diskVal = (data.emu_status && data.emu_status.free_disk_gb != null) ? data.emu_status.free_disk_gb : 'N/A';
-            footerEl.textContent = `Modo: ${data.is_live_disk ? "🟢 Arquivo em Disco Vivo" : "⚡ Telemetria Real do Nó"} | RAM Motor: ${ramVal}MB | Fingers: ${fingersVal} | Disco D: ${diskVal} livres`;
+            const nowTimeStr = new Date().toLocaleTimeString('pt-BR');
+            footerEl.innerHTML = `Modo: ${data.is_live_disk ? "🟢 Arquivo em Disco Vivo" : "⚡ Telemetria Real do Nó"} | RAM Motor: ${ramVal}MB | Fingers: ${fingersVal} | Disco D: ${diskVal} livres <span style="margin-left:8px;color:#4ade80;font-size:10px;">● Sincronizado ${nowTimeStr}</span>`;
         }
 
         // Exibe botão de auto-cura se recon=0
@@ -264,11 +266,23 @@ async function refreshFmaLiveData(isBackground = false) {
             btnHealRecon.style.display = (data.diagnosis.status === "SEM_NOVOS_SPOTS") ? "inline-block" : "none";
         }
 
-        // Gerenciamento cumulativo de histórico em memória por host (com expurgo de dados defasados)
+        // Gerenciamento cumulativo e persistente de detecções por host (nunca perde detecções confirmadas)
         const hKey = (data.hostname || fmaLiveCurrentHost || "").toUpperCase().trim();
         const incomingDets = data.recent_detections || [];
-        fmaLivePersistentDetections[hKey] = incomingDets;
-        data.recent_detections = incomingDets;
+        const prevDets = fmaLivePersistentDetections[hKey] || [];
+        const seenKeys = new Set();
+        const mergedDets = [];
+
+        for (const d of incomingDets.concat(prevDets)) {
+            const k = (d.spot_id || '') + '_' + (d.timestamp || '') + '_' + (d.channel || '');
+            if (!seenKeys.has(k)) {
+                seenKeys.add(k);
+                mergedDets.push(d);
+            }
+        }
+        mergedDets.sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+        fmaLivePersistentDetections[hKey] = mergedDets;
+        data.recent_detections = mergedDets;
 
         fmaLiveLastData = data;
         renderFmaLiveDashboard(data);
@@ -320,6 +334,11 @@ function renderFmaLiveDashboard(data) {
         ? allDetections
         : allDetections.filter(d => _chMatch(d.channel, fmaLiveSelectedChannel));
     const logs = data.raw_logs || [];
+    let lastLogTs = '';
+    for (let i = logs.length - 1; i >= 0; i--) {
+        const m = String(logs[i] || '').match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/);
+        if (m) { lastLogTs = m[1]; break; }
+    }
 
     // Cores determinísticas do diagnóstico
     const diagBorder = diag.color === "green" ? "rgba(34, 197, 94, 0.4)" : (diag.color === "yellow" ? "rgba(234, 179, 8, 0.4)" : "rgba(239, 68, 68, 0.4)");
@@ -418,7 +437,7 @@ function renderFmaLiveDashboard(data) {
                     <div>
                         <div style="font-size: 11px; font-weight: 800; color: #38bdf8; display: flex; align-items: center; gap: 4px;">
                             TODOS OS CANAIS
-                            ${fmaLiveSelectedChannel === 'ALL' ? '<span style="font-size: 8.5px; background: #0284c7; color: #fff; padding: 1px 4px; border-radius: 3px;">ATIVO</span>' : ''}
+                            <span style="font-size: 9px; background: #0284c7; color: #fff; padding: 1px 5px; border-radius: 3px; font-weight: 800;">${allDetections.length}</span>
                         </div>
                         <div style="font-size: 9.5px; color: #38bdf8; font-weight: 700;">● Exibir Tudo</div>
                     </div>
@@ -428,6 +447,7 @@ function renderFmaLiveDashboard(data) {
                 ${((data.channels_detail && data.channels_detail.length > 0) ? data.channels_detail : (data.monitored_channels || []).map(ch => ({ name: ch, full_name: ch, prog: 1 }))).map(ch => {
                     const cNameUpper = String(ch.name || ch).toUpperCase();
                     const isSelected = fmaLiveSelectedChannel === cNameUpper;
+                    const detCountForCh = allDetections.filter(d => _chMatch(d.channel, cNameUpper)).length;
                     return `
                         <div onclick="filterDetectionsByChannel('${cNameUpper}')" style="cursor: pointer; transition: all 0.2s ease; border-radius: 7px; padding: 6px 10px; display: flex; align-items: center; gap: 8px; min-width: 150px; ${isSelected ? 'border: 2px solid #4ade80; background: rgba(34, 197, 94, 0.22); box-shadow: 0 0 10px rgba(74, 222, 128, 0.4);' : 'border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(30, 41, 59, 0.7);'}" title="Filtrar e acompanhar apenas detecções de ${cNameUpper}">
                             <div style="width: 28px; height: 28px; border-radius: 5px; background: rgba(14, 165, 233, 0.2); border: 1px solid rgba(56, 189, 248, 0.4); display: flex; align-items: center; justify-content: center; font-size: 14px;">
@@ -436,10 +456,11 @@ function renderFmaLiveDashboard(data) {
                             <div>
                                 <div style="font-size: 11.5px; font-weight: 800; color: #f8fafc; display: flex; align-items: center; gap: 4px;">
                                     ${escapeHtml(ch.name || ch)}
+                                    ${detCountForCh > 0 ? `<span style="font-size: 9px; background: rgba(34, 197, 94, 0.3); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5); padding: 1px 5px; border-radius: 3px; font-weight: 800;">${detCountForCh} det</span>` : ''}
                                     ${isSelected ? '<span style="font-size: 8.5px; background: #16a34a; color: #fff; padding: 1px 4px; border-radius: 3px;">FILTRADO</span>' : ''}
                                 </div>
                                 <div style="font-size: 9.5px; color: ${isSelected ? '#4ade80' : '#86efac'}; font-weight: 700;">
-                                    ${isSelected ? '● Visualizando Agora' : `● Ativa (Prog ${ch.prog || 1})`}
+                                    ${isSelected ? `● Visualizando (${detCountForCh} detecções)` : `● Ativa (Prog ${ch.prog || 1})`}
                                 </div>
                             </div>
                         </div>
@@ -580,7 +601,7 @@ function renderFmaLiveDashboard(data) {
 
             <!-- Header do Terminal com Busca & Filtros -->
             <div style="background: #0f172a; padding: 6px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-                <div style="font-size: 11px; font-weight: 700; color: #cbd5e1; display: flex; align-items: center; gap: 8px; font-family: monospace;">
+                <div style="font-size: 11px; font-weight: 700; color: #cbd5e1; display: flex; align-items: center; gap: 8px; font-family: monospace; flex-wrap: wrap;">
                     <span style="color: ${data.is_live_disk ? '#4ade80' : '#38bdf8'};">$</span>
                     <span>${data.is_live_disk ? `fma.log Real (Capture Site — Últimas ${logs.length} linhas de disco)` : `Telemetria do Nó (${logs.length} eventos no Firestore)`}</span>
                     ${!data.is_live_disk ? `
@@ -590,6 +611,7 @@ function renderFmaLiveDashboard(data) {
                     ` : `
                         <span style="font-size: 9.5px; background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); padding: 1px 6px; border-radius: 3px; font-weight: 700;">● DISCO AO VIVO</span>
                     `}
+                    ${lastLogTs ? `<span style="font-size: 10px; color: #94a3b8; font-weight: 400; font-family: sans-serif;">• Última escrita no host: <b style="color: #f8fafc;">${escapeHtml(lastLogTs)}</b></span>` : ''}
                 </div>
 
                 <div style="display: flex; align-items: center; gap: 10px;">
