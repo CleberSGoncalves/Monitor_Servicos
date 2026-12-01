@@ -1654,18 +1654,25 @@ async def get_fma_cs01_hosts_endpoint(user: dict = Depends(get_current_user)):
 
 @app.get("/api/detection/fma-live/{hostname}")
 @app.get("/api/fleet/detection/fma-live/{hostname}")
-async def get_fma_live_endpoint(
+def get_fma_live_endpoint(
     hostname: str,
     lines: int = Query(80, ge=20, le=300),
+    pending_cmd: str = Query("", max_length=80),
+    force: bool = Query(False),
     user: dict = Depends(get_current_user)
 ):
     """
-    Retorna o payload completo de telemetria em tempo real para o modal Detection Pipeline Live:
-    Leitura viva do fma.log, status de spots/catálogo, matches instantâneos e fluxo de .EMU.
+    Retorna o payload completo de telemetria para o modal Detection Pipeline Live.
+    Executa em threadpool (def síncrono) para nunca bloquear o event loop do FastAPI.
     """
     try:
         from tracking_detection_monitor import get_fastmatching_pipeline_live
-        data = get_fastmatching_pipeline_live(hostname, max_lines=lines)
+        data = get_fastmatching_pipeline_live(
+            hostname,
+            max_lines=lines,
+            pending_cmd=pending_cmd.strip(),
+            force_firestore=force,
+        )
         return data
     except Exception as e:
         logger.error(f"[DetectionLiveAPI] Erro no live stream do FastMatching para {hostname}: {e}", exc_info=True)
@@ -1674,44 +1681,74 @@ async def get_fma_live_endpoint(
 
 @app.post("/api/detection/fma-live/{hostname}/fetch-real")
 @app.post("/api/fleet/detection/fma-live/{hostname}/fetch-real")
-async def post_fetch_real_fma_log(hostname: str, user: dict = Depends(get_current_user)):
-    """Dispara leitura read-only do fma.log real no Capture Site sob clique explícito do operador."""
-    import asyncio
+def post_fetch_real_fma_log(hostname: str, user: dict = Depends(get_current_user)):
+    """Dispara leitura read-only compacta e priorizada do fma.log + pasta .emu no Capture Site sob clique explícito do operador."""
+    import time as _time
     import uuid
     try:
         from gcp_sync import dispatch_remote_command_to_firestore, get_command_by_id
-        from remote_commands import dispatch_remote_command, get_execution_details
         from tracking_detection_monitor import (
             get_fastmatching_pipeline_live,
             set_remote_fma_log_cache,
+            decode_compact_fma_output,
             resolve_exact_hostname_case,
+            _REMOTE_FMA_PENDING_CMD,
         )
 
         h_clean = resolve_exact_hostname_case(hostname) or str(hostname or "").strip()
+        h_up = h_clean.upper()
         op_tag = f"{user.get('full_name', user.get('username', 'operador'))} ({user.get('username', 'operador')})"
-        cmd_uuid = uuid.uuid4().hex[:10]
-        exec_id = f"fma_read_{cmd_uuid}"
 
-        # O agente trunca output em ~1000 chars no Firestore: retorna tail mais recente + últimas detecções dentro de ~930 chars
-        ps_cmd = (
-            "$paths = @('D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log',"
-            "'D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMachingSvc\\fma.log',"
-            "'C:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log');"
-            "$p = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1;"
-            "if ($p) {"
-            "  $tail = @(Get-Content $p -Tail 6 -Encoding UTF8 | Where-Object { $_.Trim() -ne '' });"
-            "  $dets = @(Get-Content $p -Tail 400 -Encoding UTF8 | Select-String -Pattern 'NEW DETECTION' | Select-Object -Last 3 | ForEach-Object { $_.Line.Trim() });"
-            "  $out = New-Object System.Collections.Generic.List[string];"
-            "  $acc = 0;"
-            "  foreach ($l in @($tail + $dets | Select-Object -Unique)) {"
-            "    if (($acc + $l.Length + 2) -le 940) { $out.Add($l); $acc += $l.Length + 2 }"
-            "  };"
-            "  $out -join \"`n\""
-            "} else { Write-Output 'FMA_LOG_NOT_FOUND' }"
-        )
+        # Evita empilhar comandos duplicados se já houver um ReadFmaLog pendente recente (< 180s)
+        existing_pending = _REMOTE_FMA_PENDING_CMD.get(h_up)
+        reused_cmd = False
+        if existing_pending and existing_pending.get("id") and existing_pending.get("status") in ("pending", "processing"):
+            try:
+                c_prev = get_command_by_id(existing_pending["id"])
+                if c_prev and str(c_prev.get("status", "")).lower() in ("pending", "processing"):
+                    created_s = str(c_prev.get("created_at") or "")
+                    if created_s:
+                        from datetime import datetime, timezone
+                        c_dt = datetime.fromisoformat(created_s.replace("Z", "+00:00"))
+                        if c_dt.tzinfo is None:
+                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                        if (datetime.now(timezone.utc) - c_dt).total_seconds() < 180:
+                            exec_id = existing_pending["id"]
+                            reused_cmd = True
+            except Exception:
+                pass
 
-        # 1. Enfileira comando no Firestore para o agente físico (DNA.MonitorServiceSVC) consumir
-        try:
+        if not reused_cmd:
+            cmd_uuid = uuid.uuid4().hex[:10]
+            exec_id = f"fma_read_{cmd_uuid}"
+
+            # Payload compacto & priorizado <= 960 chars (compatível 100% com limite de 1000 chars dos agentes v1.0.21.5):
+            # 1) S| SearchStats/XmlUpdate  2) E| pasta D:\MediaDNA_V2\Data\emu  3) D| até 6 NEW DETECTION reais (-Tail 2500)  4) L| tail recente
+            ps_cmd = (
+                "$paths=@('D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log',"
+                "'D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMachingSvc\\fma.log',"
+                "'C:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log');"
+                "$p=$paths|Where-Object{Test-Path $_}|Select-Object -First 1;"
+                "if(-not $p){Write-Output 'FMA_LOG_NOT_FOUND';exit};"
+                "$lines=@(Get-Content $p -Tail 2500 -Encoding UTF8|Where-Object{$_.Trim() -ne ''});"
+                "$out=New-Object System.Collections.Generic.List[string];$acc=0;"
+                "function AddL([string]$s){if($s -and ($script:acc+$s.Length+1) -le 955){$out.Add($s);$script:acc+=$s.Length+1}};"
+                "$nf='';$sms='';$sts='';$sp='';$rec='';"
+                "$ss=$lines|Select-String -Pattern 'NumFingers=(\\d+)'|Select-Object -Last 1;"
+                "if($ss -and $ss.Line -match '^(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}).*?in\\s+([\\d\\.]+)ms.*?NumFingers=(\\d+)'){$sts=$matches[1];$sms=$matches[2];$nf=$matches[3]};"
+                "$xu=$lines|Select-String -Pattern 'XmlUpdate: Updated'|Select-Object -Last 1;"
+                "if($xu -and $xu.Line -match \"Updated\\s+'(\\d+)'\\s+spots.*?(?:recon=(\\d+))?\"){$sp=$matches[1];$rec=$matches[2]};"
+                "if($nf -or $sp){AddL(\"S|$sts|$nf|$sms|$sp|$rec\")};"
+                "$ep='D:\\MediaDNA_V2\\Data\\emu';"
+                "if(Test-Path $ep){$ef=@(Get-ChildItem $ep -Filter '*.emu' -EA SilentlyContinue|Sort-Object LastWriteTime -Desc);$cnt=$ef.Count;$ln='';$lt='';if($cnt -gt 0){$ln=$ef[0].Name;$lt=$ef[0].LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')};AddL(\"E|$cnt|$ln|$lt\")};"
+                "$dets=@($lines|Select-String -Pattern 'NEW DETECTION\\s+\\d+'|Select-Object -Last 6);"
+                "foreach($m in $dets){if($m.Line -match \"^(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}):\\s+\\[(.*?)\\].*?NEW DETECTION\\s+(\\d+),[^,]*,[^,]*,(\\d+)ms,['\\\"]([^'\\\"]+)['\\\"](?:\\(UTC\\))?(?:,(Bin=\\d+/Emu=\\d+(?:\\(\\d+\\))?))?(?:.*?ProcTimeMs\\s+(\\d+))?\"){AddL(\"D|$($matches[1])|$($matches[2])|$($matches[3])|$($matches[4])|$($matches[5])|$($matches[6])|$($matches[7])\")}};"
+                "$tail=@($lines|Select-Object -Last 6);"
+                "foreach($t in $tail){$tl=$t.Trim();if($tl.Length -gt 150){$tl=$tl.Substring(0,150)};AddL(\"L|$tl\")};"
+                "$out -join \"`n\""
+            )
+
+            # Enfileira SOMENTE no Firestore (zero SharePoint morto / zero simulador fake SQLite!)
             dispatch_remote_command_to_firestore(
                 command_id=exec_id,
                 hostname=h_clean,
@@ -1722,56 +1759,47 @@ async def post_fetch_real_fma_log(hostname: str, user: dict = Depends(get_curren
                 script=ps_cmd,
                 requested_by=op_tag,
             )
-        except Exception as e_gcp:
-            logger.warning(f"[DetectionLiveFetch] Aviso Firestore ao despachar fma.log para {h_clean}: {e_gcp}")
+            from datetime import datetime, timezone
+            _REMOTE_FMA_PENDING_CMD[h_up] = {
+                "id": exec_id,
+                "status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
 
-        # 2. Registra na tabela SQLite de comandos remotos (auditoria central NOC)
-        sql_exec_id = None
-        try:
-            sql_exec_id = dispatch_remote_command(
-                hosts=[h_clean],
-                shell_type="powershell",
-                command_script=ps_cmd,
-                command_title=f"Leitura read-only fma.log ({h_clean})",
-                requested_by=op_tag
-            )
-        except Exception as e_sql:
-            logger.warning(f"[DetectionLiveFetch] Aviso SQLite ao despachar fma.log para {h_clean}: {e_sql}")
-
-        # 3. Aguarda retorno real do agente físico (até 8 segundos)
+        # Espera curta (3s) caso o agente já tenha loop rápido; nunca trava 91s!
         found_real = False
-        for _ in range(8):
-            await asyncio.sleep(1.0)
-            # Verifica Firestore: checa tanto exec_id quanto exec_id_raw
+        cmd_status = "pending"
+        for _ in range(3):
+            _time.sleep(1.0)
             cmd_data = get_command_by_id(exec_id)
             if not cmd_data or str(cmd_data.get("status", "")).lower() not in ("completed", "concluido", "sucesso"):
-                cmd_data = get_command_by_id(f"{exec_id}_raw")
-            if cmd_data and str(cmd_data.get("status", "")).lower() in ("completed", "concluido", "sucesso"):
-                out = cmd_data.get("output") or ""
-                if out and "FMA_LOG_NOT_FOUND" not in out:
-                    lines = [l.strip() for l in out.splitlines() if l.strip()]
-                    if lines:
-                        set_remote_fma_log_cache(h_clean, lines)
-                        found_real = True
-                        break
+                cmd_raw = get_command_by_id(f"{exec_id}_raw")
+                if cmd_raw and str(cmd_raw.get("status", "")).lower() in ("completed", "concluido", "sucesso"):
+                    cmd_data = cmd_raw
+            if cmd_data:
+                cmd_status = str(cmd_data.get("status", "pending")).lower()
+                if cmd_status in ("completed", "concluido", "sucesso"):
+                    out = cmd_data.get("output") or ""
+                    if out and "FMA_LOG_NOT_FOUND" not in out:
+                        dec_lines, dec_emu = decode_compact_fma_output(out)
+                        if dec_lines or dec_emu:
+                            set_remote_fma_log_cache(h_clean, dec_lines, emu_info=dec_emu)
+                            found_real = True
+                    _REMOTE_FMA_PENDING_CMD.pop(h_up, None)
+                    break
 
-            # Verifica SQLite / Fila
-            if sql_exec_id:
-                det = get_execution_details(sql_exec_id)
-                if det and det.get("status") in ("concluido", "sucesso"):
-                    res_list = det.get("results") or []
-                    if res_list:
-                        out = res_list[0].get("stdout") or ""
-                        if out and "FMA_LOG_NOT_FOUND" not in out and not out.startswith("["):
-                            lines = [l.strip() for l in out.splitlines() if l.strip()]
-                            if lines:
-                                set_remote_fma_log_cache(h_clean, lines)
-                                found_real = True
-                                break
-
-        live_data = get_fastmatching_pipeline_live(h_clean, max_lines=150)
-        if not found_real and not live_data.get("is_live_disk"):
-            live_data["fetch_notice"] = "Comando enviado ao agente no nó físico. Aguardando transmissão do fma.log..."
+        live_data = get_fastmatching_pipeline_live(h_clean, max_lines=150, pending_cmd="" if found_real else exec_id)
+        live_data["command_id"] = exec_id
+        live_data["command_status"] = "completed" if found_real else cmd_status
+        live_data["fetched_new_from_host"] = found_real
+        live_data["reused_pending_command"] = reused_cmd
+        if not found_real:
+            ag_ver = live_data.get("agent_version") or "1.0.21.5"
+            live_data["estimated_wait_sec"] = 120
+            live_data["fetch_notice"] = (
+                f"Comando {exec_id} na fila do agente ({ag_ver} — ciclo de polling ~2–3 min). "
+                "O modal acompanhará automaticamente e atualizará a tela assim que o Capture Site responder."
+            )
         return live_data
     except Exception as e:
         logger.error(f"[DetectionLiveFetch] Erro ao buscar fma.log em {hostname}: {e}", exc_info=True)

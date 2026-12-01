@@ -391,6 +391,7 @@ namespace WinServiceFleetAgent.Core
                                     string srv = fieldsElem.TryGetProperty("service_name", out var sProp) && sProp.TryGetProperty("stringValue", out var sv) ? sv.GetString() ?? "" : "";
                                     string act = fieldsElem.TryGetProperty("action", out var aProp) && aProp.TryGetProperty("stringValue", out var av) ? av.GetString() ?? "" : "";
                                     string ver = fieldsElem.TryGetProperty("target_version", out var vProp) && vProp.TryGetProperty("stringValue", out var vv) ? vv.GetString() ?? "" : "";
+                                    string shType = fieldsElem.TryGetProperty("shell_type", out var stProp) && stProp.TryGetProperty("stringValue", out var stv) ? stv.GetString() ?? "powershell" : "powershell";
                                     string sc = fieldsElem.TryGetProperty("script", out var scProp) && scProp.TryGetProperty("stringValue", out var scv) ? scv.GetString() ?? "" : "";
 
                                     commands.Add(new CloudCommandItem
@@ -401,6 +402,7 @@ namespace WinServiceFleetAgent.Core
                                         service_name = srv,
                                         action = act,
                                         target_version = ver,
+                                        shell_type = string.IsNullOrWhiteSpace(shType) ? "powershell" : shType,
                                         script = sc,
                                         status = "pending"
                                     });
@@ -456,7 +458,7 @@ namespace WinServiceFleetAgent.Core
                     var fields = new Dictionary<string, object>
                     {
                         ["status"] = new { stringValue = status },
-                        ["output"] = new { stringValue = (output ?? "").Length > 1000 ? output.Substring(0, 1000) : (output ?? "") },
+                        ["output"] = new { stringValue = (output ?? "").Length > 32768 ? output.Substring(0, 32768) : (output ?? "") },
                         ["exit_code"] = new { integerValue = exitCode.ToString() },
                         ["completed_at"] = new { stringValue = DateTime.UtcNow.ToString("o") }
                     };
@@ -488,6 +490,46 @@ namespace WinServiceFleetAgent.Core
             catch { }
 
             return reported;
+        }
+
+        /// <summary>
+        /// Envia telemetria passiva de fma.log + pasta .emu para coleção dedicada fleet_fma_live/{docHost}
+        /// mantendo fleet_hosts enxuto e habilitando monitoramento em tempo real sem clique manual.
+        /// </summary>
+        public async Task<bool> SendFmaLiveTelemetryAsync(FmaLiveSnapshot snap)
+        {
+            if (snap == null || string.IsNullOrWhiteSpace(snap.Payload)) return false;
+            try
+            {
+                string? token = await GoogleCloudAuth.GetAccessTokenAsync();
+                if (string.IsNullOrEmpty(token)) return false;
+
+                using var gcpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                gcpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+                string docId = Uri.EscapeDataString(_hostname);
+                string url = $"https://firestore.googleapis.com/v1/projects/{GoogleCloudAuth.ProjectId}/databases/(default)/documents/fleet_fma_live/{docId}";
+
+                var fields = new Dictionary<string, object>
+                {
+                    ["hostname"] = new { stringValue = _hostname },
+                    ["raw_hostname"] = new { stringValue = Environment.MachineName },
+                    ["fma_log"] = new { stringValue = snap.Payload.Length > 30000 ? snap.Payload.Substring(0, 30000) : snap.Payload },
+                    ["emu_count"] = new { integerValue = snap.EmuCount.ToString() },
+                    ["emu_last_file"] = new { stringValue = snap.EmuLastFile ?? "" },
+                    ["emu_last_timestamp"] = new { stringValue = snap.EmuLastTimestamp ?? "" },
+                    ["updated_at"] = new { stringValue = DateTime.UtcNow.ToString("o") }
+                };
+
+                var content = new StringContent(JsonSerializer.Serialize(new { fields }), Encoding.UTF8, "application/json");
+                var resp = await gcpClient.PatchAsync(url, content);
+                return resp.IsSuccessStatusCode;
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Log($"[GoogleCloud] Aviso ao enviar fleet_fma_live: {ex.Message}");
+                return false;
+            }
         }
     }
 }

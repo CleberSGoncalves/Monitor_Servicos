@@ -136,6 +136,7 @@ Arquitetura Completa e Real da Esteira de Identificação Comercial:
 
 import json
 import re
+import time
 
 
 
@@ -355,7 +356,7 @@ def parse_fma_log_content(lines: List[str]) -> Dict[str, Any]:
         "events": []
     }
 
-    re_detection = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):\s+\[(.*?)\]\(.*?\)\s+NEW DETECTION\s+(\d+),.*?,.*?,\s*(\d+)ms,\s*['\"](.*?)['\"].*?ProcTimeMs\s+(\d+)""", re.IGNORECASE)
+    re_detection = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):\s+\[(.*?)\](?:\(.*?\))?\s+NEW DETECTION\s+(\d+),.*?,.*?,\s*(\d+)ms,\s*['\"](.*?)['\"](?:.*?ProcTimeMs\s+(\d+))?""", re.IGNORECASE)
     re_delayed = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):.*?DELAYED NEW DETECTION CANDIDATE\s+(\d+),.*?,.*?,\s*(\d+)ms,\s*['\"](.*?)['\"].*?,\s*(\d+)""", re.IGNORECASE)
     re_search = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):.*?SearchStats.*?:.*?(\d+)\s+c[oc]d packets.*?(\d+)ms.*?in\s+([\d\.]+)ms.*?NumFingers=(\d+)""", re.IGNORECASE)
     re_ram_priv = re.compile(r"""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}):\s+RAM usage\.\s+Private Working Set:\s+(\d+)Mb""", re.IGNORECASE)
@@ -365,6 +366,7 @@ def parse_fma_log_content(lines: List[str]) -> Dict[str, Any]:
 
     current_ram = {}
     spots_map = {}
+    now_dt = datetime.now()
 
     for line in lines:
         l = line.strip()
@@ -374,13 +376,14 @@ def parse_fma_log_content(lines: List[str]) -> Dict[str, Any]:
         m_det = re_detection.search(l)
         if m_det:
             res["has_detections"] = True
+            proc_ms = int(m_det.group(6)) if m_det.group(6) else None
             det_item = {
                 "timestamp": m_det.group(1),
                 "channel_code": m_det.group(2),
                 "spot_id": m_det.group(3),
                 "duration_ms": int(m_det.group(4)),
                 "air_utc": m_det.group(5),
-                "proc_time_ms": int(m_det.group(6))
+                "proc_time_ms": proc_ms
             }
             res["last_detection"] = det_item
             spots_map[det_item["spot_id"]] = {
@@ -391,21 +394,30 @@ def parse_fma_log_content(lines: List[str]) -> Dict[str, Any]:
                 "last_channel": det_item.get("channel_code", ""),
                 "type": "CONFIRMED"
             }
+            proc_txt = f"{proc_ms}ms" if proc_ms is not None else "N/A"
             res["events"].append({
                 "type": "DETECTION",
                 "badge": "NEW MATCH",
                 "color": "green",
                 "timestamp": det_item["timestamp"],
-                "summary": f"Spot #{det_item['spot_id']} detectado em {det_item['proc_time_ms']}ms (Exibição: {det_item['air_utc']})"
+                "summary": f"Spot #{det_item['spot_id']} detectado em {proc_txt} (Exibição: {det_item['air_utc']})"
             })
             continue
 
         m_del = re_delayed.search(l)
         if m_del:
-            res["delayed_candidates_count"] += 1
-            res["has_delayed_warning"] = True
+            del_ts_str = m_del.group(1)
+            is_recent_del = False
+            try:
+                del_dt = datetime.strptime(del_ts_str, "%Y-%m-%d %H:%M:%S")
+                is_recent_del = abs((now_dt - del_dt).total_seconds()) <= 7200
+            except Exception:
+                pass
+            if is_recent_del:
+                res["delayed_candidates_count"] += 1
+                res["has_delayed_warning"] = True
             del_item = {
-                "timestamp": m_del.group(1),
+                "timestamp": del_ts_str,
                 "spot_id": m_del.group(2),
                 "duration_ms": int(m_del.group(3)),
                 "broadcast_utc": m_del.group(4),
@@ -633,16 +645,98 @@ def _extract_and_update_fma_detections(hostname: str, lines: List[str], channels
     return _FMA_DETECTIONS_HISTORY[h_clean]
 
 
-def set_remote_fma_log_cache(hostname: str, lines: List[str]):
+_REMOTE_EMU_CACHE: Dict[str, dict] = {}
+_REMOTE_FMA_FETCH_TS: Dict[str, float] = {}
+_REMOTE_FMA_PENDING_CMD: Dict[str, dict] = {}
+
+
+def decode_compact_fma_output(raw_text: str) -> tuple[List[str], Optional[dict]]:
+    """
+    Decodifica tanto linhas brutas do fma.log quanto o payload compacto otimizado
+    para caber integralmente no limite de 1000 chars dos agentes v1.0.21.5:
+      - S|<ts>|<num_fingers>|<search_ms>|<spots>|<recon>
+      - E|<emu_count>|<last_emu_name>|<last_emu_ts>
+      - D|<ts>|<ch_raw>|<spot_id>|<dur_ms>|<air_utc>|<bin_emu>|<proc_ms>
+      - L|<linha_bruta_fma>
+    Retorna (linhas_canonicas_fma_log, remote_emu_info_ou_None).
+    """
+    lines_out: List[str] = []
+    emu_info: Optional[dict] = None
+    if not raw_text:
+        return lines_out, emu_info
+
+    raw_lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
+    # Descarta última linha cortada no limite de 1000 chars do agente v1.0.21.5
+    if len(raw_text) >= 995 and raw_lines and len(raw_lines[-1]) < 35 and not raw_lines[-1].startswith(("S|", "E|")):
+        raw_lines = raw_lines[:-1]
+
+    for ln in raw_lines:
+        if ln.startswith("S|"):
+            parts = ln.split("|")
+            ts = parts[1] if len(parts) > 1 and parts[1] else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            nf = parts[2] if len(parts) > 2 else ""
+            sms = parts[3] if len(parts) > 3 else ""
+            spots = parts[4] if len(parts) > 4 else ""
+            recon = parts[5] if len(parts) > 5 else ""
+            if nf.isdigit():
+                sms_val = sms if sms else "0.0"
+                lines_out.append(f"{ts}: FromRecon [0,0,001](V30): SearchStats V30: 1 cod packets searched with 60000ms of content in {sms_val}ms. OptLevel=5. NumFingers={nf}")
+            if spots.isdigit():
+                rec_part = f". (recon={recon})" if recon.isdigit() else ""
+                lines_out.append(f"{ts}: XmlUpdate: Updated '{spots}' spots in 1 seconds{rec_part}")
+        elif ln.startswith("E|"):
+            parts = ln.split("|")
+            try:
+                cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            except Exception:
+                cnt = 0
+            last_name = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+            last_ts = parts[3].strip() if len(parts) > 3 and parts[3].strip() else None
+            emu_info = {
+                "emu_files_count": cnt,
+                "last_emu_file": last_name,
+                "last_emu_timestamp": last_ts,
+                "collected_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        elif ln.startswith("D|"):
+            parts = ln.split("|")
+            if len(parts) >= 6:
+                ts, ch_raw, spot_id, dur_ms, air_utc = parts[1], parts[2], parts[3], parts[4], parts[5]
+                bin_emu = parts[6] if len(parts) > 6 else ""
+                proc_ms = parts[7] if len(parts) > 7 else ""
+                if ts and spot_id and dur_ms.isdigit():
+                    bin_seg = f",{bin_emu}" if bin_emu else ""
+                    proc_seg = f" ProcTimeMs {proc_ms}" if proc_ms.isdigit() else ""
+                    lines_out.append(
+                        f"{ts}: [{ch_raw}](V101) NEW DETECTION {spot_id},0,0,{dur_ms}ms,'{air_utc}'(UTC){bin_seg},V101{proc_seg}"
+                    )
+        elif ln.startswith("L|"):
+            inner = ln[2:].strip()
+            if inner:
+                lines_out.append(inner)
+        else:
+            lines_out.append(ln)
+
+    return lines_out, emu_info
+
+
+def set_remote_fma_log_cache(hostname: str, lines: List[str], emu_info: Optional[dict] = None):
     h_clean = str(hostname or "").strip().upper()
-    if h_clean and lines:
+    if not h_clean:
+        return
+    if emu_info:
+        _REMOTE_EMU_CACHE[h_clean] = emu_info
+    if lines:
         existing = _REMOTE_FMA_LOG_CACHE.get(h_clean, [])
         if not existing:
             cache_file = _FMA_LOGS_DIR / f"{h_clean}.json"
             if cache_file.exists():
                 try:
                     with open(cache_file, "r", encoding="utf-8") as f:
-                        existing = json.load(f).get("lines") or []
+                        d_prev = json.load(f)
+                        existing = d_prev.get("lines") or []
+                        if not _REMOTE_EMU_CACHE.get(h_clean) and d_prev.get("emu_info"):
+                            _REMOTE_EMU_CACHE[h_clean] = d_prev["emu_info"]
                 except Exception:
                     existing = []
         seen = set(existing)
@@ -652,23 +746,39 @@ def set_remote_fma_log_cache(hostname: str, lines: List[str]):
                 seen.add(l)
                 merged.append(l)
         _REMOTE_FMA_LOG_CACHE[h_clean] = merged[-500:]
+        _REMOTE_FMA_FETCH_TS[h_clean] = time.time()
         try:
             _FMA_LOGS_DIR.mkdir(parents=True, exist_ok=True)
             cache_file = _FMA_LOGS_DIR / f"{h_clean}.json"
+            payload = {
+                "hostname": h_clean,
+                "lines": merged[-500:],
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if _REMOTE_EMU_CACHE.get(h_clean):
+                payload["emu_info"] = _REMOTE_EMU_CACHE[h_clean]
             with open(cache_file, "w", encoding="utf-8") as f:
-                json.dump({"hostname": h_clean, "lines": merged[-500:], "saved_at": datetime.now(timezone.utc).isoformat()}, f, ensure_ascii=False)
+                json.dump(payload, f, ensure_ascii=False)
         except Exception as e:
             logger.warning(f"Erro ao persistir cache de fma.log em disco para {h_clean}: {e}")
 
         # Extrai e atualiza detecções históricas para o host
         _extract_and_update_fma_detections(h_clean, merged)
 
-def get_remote_fma_log_cache(hostname: str) -> List[str]:
+
+def get_remote_fma_log_cache(hostname: str, force_firestore: bool = False) -> List[str]:
     h_clean = str(hostname or "").strip().upper()
     if not h_clean:
         return []
 
-    # 1. Consulta Firestore na coleção fleet_commands (comandos completados recentemente)
+    now_ts = time.time()
+    last_fetch = _REMOTE_FMA_FETCH_TS.get(h_clean, 0.0)
+
+    # 0. TTL em memória (15s): evita 40 queries Firestore/min durante auto-refresh de 3-5s
+    if not force_firestore and (now_ts - last_fetch) < 15.0 and h_clean in _REMOTE_FMA_LOG_CACHE:
+        return _REMOTE_FMA_LOG_CACHE[h_clean]
+
+    # 1. Consulta Firestore: (a) coleção nativa fleet_fma_live/{docHost} (agente v1.0.22.0+) + (b) fleet_commands ReadFmaLog sem limit(30) cego
     try:
         from gcp_sync import get_firestore_client, resolve_raw_hostname_for_command
         client = get_firestore_client()
@@ -680,30 +790,87 @@ def get_remote_fma_log_cache(hostname: str) -> List[str]:
                 if cand and cand not in candidate_hosts:
                     candidate_hosts.append(cand)
 
-            cmds = client.collection("fleet_commands").where("action", "==", "ReadFmaLog").where("hostname", "in", candidate_hosts[:10]).limit(30).stream()
+            collected_lines: List[str] = []
+            latest_emu: Optional[dict] = None
+
+            # 1a. Coleta nativa em tempo real (fleet_fma_live/{docHost}) — agentes v1.0.22.0+
+            for doc_cand in (exact_h, h_clean):
+                if not doc_cand:
+                    continue
+                try:
+                    live_snap = client.collection("fleet_fma_live").document(doc_cand).get()
+                    if live_snap and live_snap.exists:
+                        ld = live_snap.to_dict() or {}
+                        raw_live_out = ld.get("fma_log") or ld.get("output") or ""
+                        if raw_live_out:
+                            dec_lines, dec_emu = decode_compact_fma_output(raw_live_out)
+                            collected_lines.extend(dec_lines)
+                            if dec_emu:
+                                latest_emu = dec_emu
+                        if ld.get("emu_last_file") or ld.get("emu_count") is not None:
+                            latest_emu = {
+                                "emu_files_count": int(ld.get("emu_count") or 0),
+                                "last_emu_file": ld.get("emu_last_file"),
+                                "last_emu_timestamp": ld.get("emu_last_timestamp"),
+                                "collected_at": ld.get("updated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                        break
+                except Exception:
+                    pass
+
+            # 1b. Comandos ReadFmaLog no Firestore (SEM limit(30) sem order_by para nunca descartar comandos novos!)
+            cmds = client.collection("fleet_commands").where("action", "==", "ReadFmaLog").where("hostname", "in", candidate_hosts[:10]).stream()
             completed_cmds = []
+            newest_pending = None
+            now_utc_dt = datetime.now(timezone.utc)
+
             for c in cmds:
-                cd = c.to_dict()
-                if str(cd.get("status", "")).lower() in ("completed", "concluido", "sucesso"):
+                cd = c.to_dict() or {}
+                st = str(cd.get("status", "")).lower()
+                ts_key = str(cd.get("completed_at") or cd.get("updated_at") or cd.get("created_at") or "")
+                if st in ("completed", "concluido", "sucesso"):
                     out = cd.get("output") or ""
                     if out and "FMA_LOG_NOT_FOUND" not in out:
-                        completed_cmds.append((str(cd.get("created_at") or cd.get("updated_at") or ""), out))
+                        completed_cmds.append((ts_key, out))
+                elif st in ("pending", "processing"):
+                    created_str = str(cd.get("created_at") or "")
+                    # Só considera pendente vivo se criado nos últimos 5 min e com casing canônico (não órfão antigo)
+                    try:
+                        c_dt = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+                        if c_dt.tzinfo is None:
+                            c_dt = c_dt.replace(tzinfo=timezone.utc)
+                        age_s = (now_utc_dt - c_dt).total_seconds()
+                        if 0 <= age_s <= 300 and (newest_pending is None or created_str > newest_pending["created_at"]):
+                            newest_pending = {
+                                "id": c.id,
+                                "status": st,
+                                "created_at": created_str,
+                                "age_seconds": int(age_s),
+                            }
+                    except Exception:
+                        pass
+
+            if newest_pending:
+                _REMOTE_FMA_PENDING_CMD[h_clean] = newest_pending
+            else:
+                _REMOTE_FMA_PENDING_CMD.pop(h_clean, None)
 
             # Ordena cronologicamente (mais antigo -> mais novo) para manter o tail real no final
             completed_cmds.sort(key=lambda x: x[0])
-            collected_lines = []
             for _, out in completed_cmds[-8:]:
-                raw_lines = [l.strip() for l in out.splitlines() if l.strip()]
-                # Descarta última linha truncada no corte de 1000 chars do agente (ex: "2026-11-30 0")
-                if len(out) >= 995 and raw_lines and len(raw_lines[-1]) < 35:
-                    raw_lines = raw_lines[:-1]
-                collected_lines.extend(raw_lines)
-            if collected_lines:
-                set_remote_fma_log_cache(h_clean, collected_lines)
+                dec_lines, dec_emu = decode_compact_fma_output(out)
+                collected_lines.extend(dec_lines)
+                if dec_emu:
+                    latest_emu = dec_emu
+
+            _REMOTE_FMA_FETCH_TS[h_clean] = now_ts
+            if collected_lines or latest_emu:
+                set_remote_fma_log_cache(h_clean, collected_lines, emu_info=latest_emu)
                 if _REMOTE_FMA_LOG_CACHE.get(h_clean):
                     return _REMOTE_FMA_LOG_CACHE[h_clean]
     except Exception as e:
         logger.warning(f"Erro ao recuperar fma.log do Firestore para {h_clean}: {e}")
+        _REMOTE_FMA_FETCH_TS[h_clean] = now_ts
 
     # 2. Checa memória
     if h_clean in _REMOTE_FMA_LOG_CACHE and _REMOTE_FMA_LOG_CACHE[h_clean]:
@@ -716,12 +883,15 @@ def get_remote_fma_log_cache(hostname: str) -> List[str]:
             with open(cache_file, "r", encoding="utf-8") as f:
                 d = json.load(f)
                 lines = d.get("lines") or []
+                if d.get("emu_info"):
+                    _REMOTE_EMU_CACHE[h_clean] = d["emu_info"]
                 if lines:
                     _REMOTE_FMA_LOG_CACHE[h_clean] = lines
                     return lines
         except Exception as e:
             logger.warning(f"Erro ao ler cache de fma.log em disco para {h_clean}: {e}")
 
+    _REMOTE_FMA_LOG_CACHE.setdefault(h_clean, [])
     return _REMOTE_FMA_LOG_CACHE.get(h_clean, [])
 
 def _load_fma_detections_from_disk():
@@ -1479,7 +1649,9 @@ def generate_fastmatching_playbook(parsed: Dict[str, Any], hostname: str = "", e
 
     delayed_count = parsed.get("delayed_candidates_count", 0)
     last_det_raw = parsed.get("last_detection") or {}
-    proc_time_raw = last_det_raw.get("proc_time_ms", 1000)
+    proc_time_raw = last_det_raw.get("proc_time_ms")
+    if proc_time_raw is None:
+        proc_time_raw = 1000
 
     # ANTI-FLAPPING: Diferenciação entre Atraso Persistente e Soluço Transitório Reabsorvido
     if delayed_count >= 2 or (delayed_count == 1 and proc_time_raw >= 1800):
@@ -1510,7 +1682,7 @@ def generate_fastmatching_playbook(parsed: Dict[str, Any], hostname: str = "", e
         }
 
     last_det = parsed.get("last_detection") or {}
-    proc_time = last_det.get("proc_time_ms", 0)
+    proc_time = last_det.get("proc_time_ms") or 0
     if proc_time > 3000:
         return {
             "problem_title": f"Sobrecarga de CPU / Varredura Lenta do FastMatching (ProcTimeMs: {proc_time}ms)",
@@ -3785,7 +3957,10 @@ def clean_channel_code(name: str) -> str:
         return "TV BRASIL"
     if "CULTURA" in c:
         return "CULTURA"
-    return name.split()[0].upper()
+    toks = name.split()
+    if len(toks) >= 2 and toks[0].upper() in ("TV", "REDE", "CANAL"):
+        return f"{toks[0]} {toks[1]}".upper()
+    return toks[0].upper() if toks else name.upper()
 
 
 def get_channels_for_praca(praca_name: str, hostname: str = "") -> List[Dict[str, Any]]:
@@ -3897,14 +4072,19 @@ def get_channels_for_praca(praca_name: str, hostname: str = "") -> List[Dict[str
     return channels
 
 
-def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[str, Any]:
+def get_fastmatching_pipeline_live(
+    hostname: str,
+    max_lines: int = 100,
+    pending_cmd: str = "",
+    force_firestore: bool = False,
+) -> Dict[str, Any]:
     """
     Coleta e processa a telemetria viva do FastMatching para um Capture Site CS01:
     - Leitura viva e estruturada do fma.log (local ou via telemetria remota do nó)
     - Status de catálogo de spots (sincronização SGG, total carregado, recon count)
     - Detecções automáticas recentes (ID, nome do spot, canal, horário, ProcTime, score)
-    - Taxa e fluxo de geração de arquivos .EMU em D:\\MediaDNA_V2\\Data\\emu
-    - Diagnóstico determinístico consolidado (Ativo, Parado, Sem Novos Spots, Gargalo de Leitura)
+    - Taxa e fluxo de geração de arquivos .EMU em D:\\MediaDNA_V2\\Data\\emu (remoto via agente)
+    - Acompanhamento assíncrono O(1) de comando ReadFmaLog pendente (?pending_cmd=...)
     """
     import re
     from datetime import datetime, timezone, timedelta
@@ -3914,8 +4094,40 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
     h_clean = clean_target_hostname(hostname)
     exact_hostname = resolve_exact_hostname_case(hostname) or h_clean
 
-    # 1. Obter telemetria do nó a partir do snapshot canônico
-    node_telemetry = get_fastmatching_node_telemetry(h_clean, force_refresh=True)
+    # 0. Se o cliente está acompanhando um comando pendente (?pending_cmd=...), faz 1 leitura pontual O(1)
+    fetched_new_from_host = False
+    tracked_cmd_info = None
+    if pending_cmd:
+        try:
+            from gcp_sync import get_command_by_id
+            cmd_data = get_command_by_id(pending_cmd)
+            if not cmd_data or str(cmd_data.get("status", "")).lower() not in ("completed", "concluido", "sucesso"):
+                cmd_raw = get_command_by_id(f"{pending_cmd}_raw")
+                if cmd_raw and str(cmd_raw.get("status", "")).lower() in ("completed", "concluido", "sucesso"):
+                    cmd_data = cmd_raw
+            if cmd_data:
+                st_low = str(cmd_data.get("status", "pending")).lower()
+                tracked_cmd_info = {
+                    "id": pending_cmd,
+                    "status": st_low,
+                    "created_at": str(cmd_data.get("created_at") or ""),
+                    "completed_at": str(cmd_data.get("completed_at") or ""),
+                }
+                if st_low in ("completed", "concluido", "sucesso"):
+                    out = cmd_data.get("output") or ""
+                    if out and "FMA_LOG_NOT_FOUND" not in out:
+                        dec_lines, dec_emu = decode_compact_fma_output(out)
+                        if dec_lines or dec_emu:
+                            set_remote_fma_log_cache(h_clean, dec_lines, emu_info=dec_emu)
+                            fetched_new_from_host = True
+                    _REMOTE_FMA_PENDING_CMD.pop(h_clean, None)
+                elif st_low in ("pending", "processing"):
+                    _REMOTE_FMA_PENDING_CMD[h_clean] = tracked_cmd_info
+        except Exception as e_trk:
+            logger.warning(f"[DetectionLive] Aviso ao consultar pending_cmd={pending_cmd}: {e_trk}")
+
+    # 1. Obter telemetria do nó a partir do snapshot canônico (SEM force_refresh=True a cada 3s!)
+    node_telemetry = get_fastmatching_node_telemetry(h_clean, force_refresh=False)
     raw_services = get_fleet_services()
 
     # Localizar serviços específicos deste host
@@ -3992,9 +4204,11 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
         {"name": "BAND", "full_name": "Rede Bandeirantes", "prog": 3}
     ]
 
-    # Se não houver arquivo físico localmente na máquina do Dashboard, verifica se há cache/fma.log real transmitido pelo nó
+    # Se não houver arquivo físico localmente na máquina do Dashboard, verifica cache/fma.log real transmitido pelo nó (CHAMADO 1 ÚNICA VEZ!)
+    is_local_cs_disk = is_live_disk
+    remote_fma_lines: List[str] = []
     if not is_live_disk:
-        remote_fma_lines = get_remote_fma_log_cache(h_clean)
+        remote_fma_lines = get_remote_fma_log_cache(h_clean, force_firestore=force_firestore)
         if remote_fma_lines:
             log_lines = remote_fma_lines[-max(max_lines, 300):]
             is_live_disk = True
@@ -4042,6 +4256,9 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
         is_synchronized = not is_recon_zero and (
             (total_spots is not None and total_spots > 0) or (real_ram_mb >= 100 and is_fm_running)
         )
+        # Evita contradição visual "Sincronizado (recon=0)" quando fingers/RAM comprovam catálogo íntegro
+        if is_synchronized and recon_count == 0:
+            recon_count = None
     else:
         # Modo Telemetria do Agente (sem disco local montado - DADOS ESTRITAMENTE REAIS, ZERO MOCK)
         parsed_log = {"events": [], "search_stats": None, "ram_usage": {"working_set_mb": real_ram_mb, "private_mb": real_ram_mb}}
@@ -4072,8 +4289,8 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
         "status_color": "green" if is_synchronized else "red"
     }
 
-    # 5. Detecções Automáticas Recentes (ESTRITAMENTE a partir de fma.log real ou telemetria canônica MediaDNA)
-    firestore_fma_lines = fm_tel.get("fma_log") or cs_tel.get("fma_log") or get_remote_fma_log_cache(h_clean) or []
+    # 5. Detecções Automáticas Recentes (reutiliza remote_fma_lines já carregado — ZERO query duplicada!)
+    firestore_fma_lines = fm_tel.get("fma_log") or cs_tel.get("fma_log") or remote_fma_lines or []
     if isinstance(firestore_fma_lines, str):
         firestore_fma_lines = [l.strip() for l in firestore_fma_lines.splitlines() if l.strip()]
     if not is_live_disk and firestore_fma_lines:
@@ -4105,37 +4322,63 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
     for line in log_lines:
         m_ts = re.match(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(.*)$", line)
         if m_ts:
-            # Descarta linhas cortadas/vazias sem conteúdo após o timestamp
             if not m_ts.group(2).strip(": "):
                 continue
             norm_ts = _normalize_log_timestamp_to_local(m_ts.group(1), now)
             norm_log_lines.append(f"{norm_ts}{m_ts.group(2)}")
         elif len(line.strip()) > 20:
             norm_log_lines.append(line)
-    # Remove duplicatas preservando ordem e ordena por timestamp
     dedup_logs = list(dict.fromkeys(norm_log_lines))
     dedup_logs.sort(key=_line_ts_key)
     log_lines = dedup_logs[-max_lines:]
 
-    # 6. Geração de .EMU (D:\MediaDNA_V2\Data\emu)
+    # Frescor real e honesto do fma.log (sem nunca mentir "Ao Vivo" para cache velho!)
+    last_log_ts = ""
+    log_age_seconds = None
+    for ln in reversed(log_lines):
+        m_lt = re.match(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", ln)
+        if m_lt:
+            last_log_ts = m_lt.group(1)
+            try:
+                lt_dt = datetime.strptime(last_log_ts, "%Y-%m-%d %H:%M:%S")
+                log_age_seconds = max(0, int((now - lt_dt).total_seconds()))
+            except Exception:
+                pass
+            break
+
+    if not log_lines:
+        data_freshness = "no_log"
+    elif log_age_seconds is not None and log_age_seconds <= 300:
+        data_freshness = "live"
+    elif log_age_seconds is not None and log_age_seconds <= 3600:
+        data_freshness = "recent_cache"
+    else:
+        data_freshness = "stale_cache"
+
+    # 6. Geração de .EMU (D:\MediaDNA_V2\Data\emu — remoto via agente para CS remoto, nunca disco local do Dashboard!)
     emu_files_count = 0
     last_emu_name = None
     last_emu_time = None
-    emu_path = Path(r"D:\MediaDNA_V2\Data\emu")
-
-    if emu_path.exists():
-        try:
-            emu_candidates = sorted(list(emu_path.glob("*.emu")), key=lambda p: p.stat().st_mtime, reverse=True)
-            emu_files_count = len(emu_candidates)
-            if emu_candidates:
-                last_emu_name = emu_candidates[0].name
-                last_emu_time = datetime.fromtimestamp(emu_candidates[0].stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-        except Exception as e:
-            logger.warning(f"Erro ao ler pasta EMU {emu_path}: {e}")
+    remote_emu = _REMOTE_EMU_CACHE.get(h_clean) or {}
+    if remote_emu:
+        emu_files_count = int(remote_emu.get("emu_files_count") or 0)
+        last_emu_name = remote_emu.get("last_emu_file")
+        last_emu_time = remote_emu.get("last_emu_timestamp")
+    elif is_local_cs_disk:
+        emu_path = Path(r"D:\MediaDNA_V2\Data\emu")
+        if emu_path.exists():
+            try:
+                emu_candidates = sorted(list(emu_path.glob("*.emu")), key=lambda p: p.stat().st_mtime, reverse=True)
+                emu_files_count = len(emu_candidates)
+                if emu_candidates:
+                    last_emu_name = emu_candidates[0].name
+                    last_emu_time = datetime.fromtimestamp(emu_candidates[0].stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception as e:
+                logger.warning(f"Erro ao ler pasta EMU {emu_path}: {e}")
 
     active_channels_count = len(channels) if channels else 3
     expected_cpm = float(active_channels_count)
-    actual_cpm = float(emu_files_count) if is_live_disk and emu_path.exists() else None
+    actual_cpm = float(emu_files_count) if (remote_emu or is_local_cs_disk) and (emu_files_count > 0 or last_emu_name) else None
 
     emu_flow_status = "FLOWING" if (is_fm_running and atria_running) else ("STOPPED" if not atria_running else "BUFFER_DELAY")
     free_disk_val = real_disk_d if (real_disk_d and str(real_disk_d).strip().upper() != "N/A") else disk_d_livre
@@ -4207,16 +4450,33 @@ def get_fastmatching_pipeline_live(hostname: str, max_lines: int = 100) -> Dict[
     num_fingers_real = search_stats.get("num_fingers")
     search_ms_real = search_stats.get("search_ms")
 
+    detected_channels = []
+    seen_det_ch = set()
+    for d in recent_detections:
+        ch_lbl = str(d.get("channel") or "").strip()
+        if ch_lbl and ch_lbl.upper() not in seen_det_ch:
+            seen_det_ch.add(ch_lbl.upper())
+            detected_channels.append(ch_lbl)
+
+    pending_cmd_out = tracked_cmd_info or _REMOTE_FMA_PENDING_CMD.get(h_clean)
+
     return {
         "success": True,
         "hostname": exact_hostname,
         "hostname_upper": h_clean,
         "praca": praca,
+        "agent_version": agent_version,
         "monitored_channels": [c["name"] for c in channels],
+        "detected_channels": detected_channels,
         "channels_detail": channels,
         "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
         "log_source": log_source,
         "is_live_disk": is_live_disk,
+        "data_freshness": data_freshness,
+        "last_log_timestamp": last_log_ts,
+        "log_age_seconds": log_age_seconds,
+        "fetched_new_from_host": fetched_new_from_host,
+        "pending_command": pending_cmd_out,
         "diagnosis": {
             "status": pipeline_status,
             "title": diag_title,

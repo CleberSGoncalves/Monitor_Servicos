@@ -92,9 +92,28 @@ namespace WinServiceFleetAgent
             // Garante o hand-shake imediato (< 50ms) com o Service Control Manager do Windows (evita Erro 1053)
             await Task.Yield();
 
-            // Adiciona Jitter aleatório (1 a 120s) para desincronizar chamadas no Microsoft Graph e SharePoint entre as 195 máquinas
+            // Loop dedicado leve de alta velocidade para fleet_commands (10s) — derruba latência de ~180s para <10s
+            var fastCmdLoop = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                while (!stoppingToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        _orchestrator.PollRemoteCommandsFast();
+                    }
+                    catch { }
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+                    }
+                    catch (OperationCanceledException) { break; }
+                }
+            }, stoppingToken);
+
+            // Adiciona Jitter aleatório (1 a 120s) para desincronizar chamadas pesadas entre as máquinas
             int initialJitter = Random.Shared.Next(1, 120);
-            _logger.LogInformation($"WinServiceFleetAgent - Serviço iniciado com Jitter de {initialJitter}s.");
+            _logger.LogInformation($"WinServiceFleetAgent - Serviço iniciado com Jitter de {initialJitter}s (comandos rápidos a cada 10s).");
             await Task.Delay(TimeSpan.FromSeconds(initialJitter), stoppingToken);
 
             while (!stoppingToken.IsCancellationRequested)
@@ -112,6 +131,7 @@ namespace WinServiceFleetAgent
                 await Task.Delay(TimeSpan.FromSeconds(_pollingIntervalSeconds + jitterSeconds), stoppingToken);
             }
 
+            try { await fastCmdLoop; } catch { }
             _logger.LogInformation("WinServiceFleetAgent - Serviço finalizado.");
         }
     }

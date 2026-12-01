@@ -84,6 +84,15 @@ namespace WinServiceFleetAgent.Core
             );
         }
 
+        public void PollRemoteCommandsFast()
+        {
+            try
+            {
+                _remoteCommands.PollInBackground();
+            }
+            catch { }
+        }
+
         public async Task RunCycleAsync()
         {
             FileLogger.Log($"==================================================");
@@ -419,6 +428,23 @@ namespace WinServiceFleetAgent.Core
             catch (Exception exCh)
             {
                 FileLogger.LogError("[FleetOrchestrator] Erro no ciclo de monitoramento de canais DTV", exCh);
+            }
+
+            // Passo 2.6: Coleta passiva read-only de fma.log + pasta .emu (apenas quando FastMatchingSvc está ativo)
+            if (isFastMatchingRunning)
+            {
+                try
+                {
+                    var fmaSnap = FmaLogCollector.Collect();
+                    if (fmaSnap.FoundLog || fmaSnap.EmuCount > 0)
+                    {
+                        await _cloudClient.SendFmaLiveTelemetryAsync(fmaSnap);
+                    }
+                }
+                catch (Exception exFma)
+                {
+                    FileLogger.Log($"[FleetOrchestrator] Aviso na coleta passiva FMA: {exFma.Message}");
+                }
             }
         }
 

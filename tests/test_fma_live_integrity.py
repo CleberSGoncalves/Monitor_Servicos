@@ -11,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "dashboard"))
 from tracking_detection_monitor import (
     _extract_and_update_fma_detections,
     _normalize_log_timestamp_to_local,
+    clean_channel_code,
+    decode_compact_fma_output,
+    parse_fma_log_content,
     resolve_exact_hostname_case,
 )
 
@@ -62,7 +65,10 @@ def test_live_api_aracaju_integrity():
     assert d["emu_status"]["free_disk_gb"] != "N/A"
     assert d["spots_status"]["loaded"] is True
     assert d["engine_performance"]["ram_working_set_mb"] >= 500
-    assert d["diagnosis"]["status"] != "SEM_EMU"
+    assert d["diagnosis"]["status"] not in ("SEM_EMU", "GARGALO_LEITURA")
+    assert d["data_freshness"] in ("live", "recent_cache", "stale_cache", "no_log")
+    assert isinstance(d.get("detected_channels"), list)
+    assert not (d["spots_status"]["is_synchronized"] and d["spots_status"]["recon_count"] == 0)
 
     for det in d["recent_detections"]:
         assert det.get("source") == "fma_log_real"
@@ -73,3 +79,37 @@ def test_live_api_aracaju_integrity():
     for line in d["raw_logs"]:
         if "30/11/2026" in line or "28/11/2026" in line:
             assert not line.startswith("2026-12-01"), f"Data falsificada detectada: {line}"
+
+
+def test_decode_compact_fma_output_and_parse_truncated_detection():
+    compact = "\n".join([
+        "S|2026-12-01 20:05:00|8420|42.5|9288|12",
+        "E|3|ch1084_20261201_200500.emu|2026-12-01 20:05:01",
+        "D|2026-12-01 20:04:55|1084,328,001|18112233|30000|2026-12-01T23:04:20.100|Bin=80/Emu=77(0)|",
+        "L|2026-12-01 20:05:00: [1084,328,001](V101) New file mark received!",
+    ])
+    lines, emu = decode_compact_fma_output(compact)
+    assert emu is not None
+    assert emu["emu_files_count"] == 3
+    assert emu["last_emu_file"] == "ch1084_20261201_200500.emu"
+
+    parsed = parse_fma_log_content(lines)
+    assert parsed["has_detections"] is True
+    assert parsed["last_detection"]["spot_id"] == "18112233"
+    assert parsed["last_detection"]["proc_time_ms"] is None
+    assert parsed["search_stats"]["num_fingers"] == 8420
+    assert parsed["search_stats"]["search_ms"] == 42.5
+
+
+def test_old_delayed_warning_does_not_trigger_false_alarm_today():
+    old_lines = [
+        "2026-11-28 06:40:56: [1084,328,001](V30) *WARNING* DELAYED NEW DETECTION CANDIDATE 18007290,0,1795855881296,30928ms,'2026-11-28T08:51:21.296'(UTC),85"
+    ]
+    parsed = parse_fma_log_content(old_lines)
+    assert parsed["has_delayed_warning"] is False
+    assert parsed["delayed_candidates_count"] == 0
+
+
+def test_clean_channel_code_does_not_truncate_tv_prefix():
+    assert clean_channel_code("TV InterTV Alto Litoral") != "TV"
+    assert clean_channel_code("TV Serra Sul") == "TV SERRA"
