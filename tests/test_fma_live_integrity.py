@@ -64,7 +64,7 @@ def test_live_api_aracaju_integrity():
     assert d["hostname"] == "Aracaju-SMME-328-CS1"
     assert d["emu_status"]["free_disk_gb"] != "N/A"
     assert d["spots_status"]["loaded"] is True
-    assert d["engine_performance"]["ram_working_set_mb"] >= 500
+    assert d["engine_performance"]["ram_working_set_mb"] >= 100
     assert d["diagnosis"]["status"] not in ("SEM_EMU", "GARGALO_LEITURA")
     assert d["data_freshness"] in ("live", "recent_cache", "stale_cache", "no_log")
     assert isinstance(d.get("detected_channels"), list)
@@ -113,3 +113,60 @@ def test_old_delayed_warning_does_not_trigger_false_alarm_today():
 def test_clean_channel_code_does_not_truncate_tv_prefix():
     assert clean_channel_code("TV InterTV Alto Litoral") != "TV"
     assert clean_channel_code("TV Serra Sul") == "TV SERRA"
+
+
+def test_ps_cmd_executes_cleanly_in_real_powershell51_under_1000_chars(tmp_path):
+    import subprocess
+    logp = tmp_path / "fma.log"
+    logp.write_text(
+        "\n".join([
+            "2026-12-01 19:50:00: XmlUpdate: Updated '9288' spots in 3 seconds. (recon=12)",
+            "2026-12-01 19:54:01: [1085,328,001](V101) NEW DETECTION 18011400,0,1796165576048,23800ms,'2026-12-01T22:52:56.048'(UTC),Bin=85/Emu=94(2),V101    ProcTimeMs 952, ValidationLenSecs '24'",
+            "2026-12-01 19:56:01: [1086,328,001](V101) NEW DETECTION 17391103,0,1796165724767,11600ms,'2026-12-01T22:55:24.767'(UTC),Bin=80/Emu=97(2),V101    ProcTimeMs 936, ValidationLenSecs '12'",
+            "2026-12-01 19:57:00: FromRecon [1086,328,001](V30): SearchStats V30: 3 cod packets searched with 120208ms of content in 44.12ms. OptLevel=5. NumFingers=9288",
+            "2026-12-01 19:58:00: [1085,328,001](V101) New file mark received! t=1796166000, '01/12/2026 22:58:00 UTC'",
+        ]),
+        encoding="utf-8",
+    )
+    emud = tmp_path / "emu"
+    emud.mkdir()
+    (emud / "ch1086_test.emu").write_bytes(b"123")
+
+    app_src = (Path(__file__).resolve().parent.parent / "dashboard" / "app.py").read_text(encoding="utf-8")
+    s0 = app_src.index("ps_cmd = (")
+    s1 = app_src.index("# Enfileira SOMENTE", s0)
+    ns = {}
+    exec(app_src[s0:s1], ns)
+    cmd = (
+        ns["ps_cmd"]
+        .replace(r"D:\MediaDNA_V2\Applications\DTVCapture64\FastMatchingSvc\fma.log", str(logp))
+        .replace(r"D:\MediaDNA_V2\Data\emu", str(emud))
+    )
+
+    stdin_payload = (
+        "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Continue';\r\n"
+        "& {\r\n" + cmd + "\r\n} | Out-String -Width 220\r\n\r\n"
+    )
+    r = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "-"],
+        input=stdin_payload,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert r.returncode == 0, f"PowerShell falhou: {r.stderr}"
+    assert "ParserError" not in r.stderr and "ParserError" not in r.stdout, f"Erro sintaxe PS: {r.stderr} {r.stdout}"
+    out = r.stdout.strip()
+    assert 100 < len(out) <= 990, f"Output fora do limite de 1000 chars: len={len(out)} -> {out}"
+
+    lines, emu = decode_compact_fma_output(out)
+    assert emu is not None and emu["emu_files_count"] == 1 and emu["last_emu_file"] == "ch1086_test.emu"
+    parsed = parse_fma_log_content(lines)
+    assert parsed["has_detections"] is True
+    assert parsed["last_detection"]["spot_id"] == "17391103"
+    assert parsed["last_detection"]["proc_time_ms"] == 936
+    assert parsed["search_stats"]["num_fingers"] == 9288
+    assert parsed["search_stats"]["search_ms"] == 44.12

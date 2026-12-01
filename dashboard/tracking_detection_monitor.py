@@ -385,6 +385,9 @@ def parse_fma_log_content(lines: List[str]) -> Dict[str, Any]:
                 "air_utc": m_det.group(5),
                 "proc_time_ms": proc_ms
             }
+            prev_ld = res.get("last_detection") or {}
+            if proc_ms is None and prev_ld.get("spot_id") == det_item["spot_id"] and prev_ld.get("timestamp") == det_item["timestamp"] and prev_ld.get("proc_time_ms") is not None:
+                det_item["proc_time_ms"] = prev_ld["proc_time_ms"]
             res["last_detection"] = det_item
             spots_map[det_item["spot_id"]] = {
                 "spot_id": det_item["spot_id"],
@@ -664,6 +667,9 @@ def decode_compact_fma_output(raw_text: str) -> tuple[List[str], Optional[dict]]
     emu_info: Optional[dict] = None
     if not raw_text:
         return lines_out, emu_info
+    # Nunca ingerir erros de parser PowerShell no cache do fma.log
+    if "ParserError" in raw_text or "FullyQualifiedErrorId" in raw_text or "CategoryInfo" in raw_text:
+        return [], None
 
     raw_lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
     # Descarta última linha cortada no limite de 1000 chars do agente v1.0.21.5
