@@ -1681,22 +1681,32 @@ async def post_fetch_real_fma_log(hostname: str, user: dict = Depends(get_curren
     try:
         from gcp_sync import dispatch_remote_command_to_firestore, get_command_by_id
         from remote_commands import dispatch_remote_command, get_execution_details
-        from tracking_detection_monitor import get_fastmatching_pipeline_live, set_remote_fma_log_cache
+        from tracking_detection_monitor import (
+            get_fastmatching_pipeline_live,
+            set_remote_fma_log_cache,
+            resolve_exact_hostname_case,
+        )
 
-        h_clean = str(hostname or "").strip()
+        h_clean = resolve_exact_hostname_case(hostname) or str(hostname or "").strip()
         op_tag = f"{user.get('full_name', user.get('username', 'operador'))} ({user.get('username', 'operador')})"
         cmd_uuid = uuid.uuid4().hex[:10]
         exec_id = f"fma_read_{cmd_uuid}"
 
+        # O agente trunca output em ~1000 chars no Firestore: retorna tail mais recente + últimas detecções dentro de ~930 chars
         ps_cmd = (
             "$paths = @('D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log',"
             "'D:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMachingSvc\\fma.log',"
             "'C:\\MediaDNA_V2\\Applications\\DTVCapture64\\FastMatchingSvc\\fma.log');"
             "$p = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1;"
             "if ($p) {"
-            "  $tail = Get-Content $p -Tail 150 -Encoding UTF8;"
-            "  $dets = Get-Content $p -Encoding UTF8 | Select-String -Pattern 'NEW DETECTION' | Select-Object -Last 30 | ForEach-Object { $_.Line };"
-            "  @($dets; $tail) | Select-Object -Unique"
+            "  $tail = @(Get-Content $p -Tail 6 -Encoding UTF8 | Where-Object { $_.Trim() -ne '' });"
+            "  $dets = @(Get-Content $p -Tail 400 -Encoding UTF8 | Select-String -Pattern 'NEW DETECTION' | Select-Object -Last 3 | ForEach-Object { $_.Line.Trim() });"
+            "  $out = New-Object System.Collections.Generic.List[string];"
+            "  $acc = 0;"
+            "  foreach ($l in @($tail + $dets | Select-Object -Unique)) {"
+            "    if (($acc + $l.Length + 2) -le 940) { $out.Add($l); $acc += $l.Length + 2 }"
+            "  };"
+            "  $out -join \"`n\""
             "} else { Write-Output 'FMA_LOG_NOT_FOUND' }"
         )
 

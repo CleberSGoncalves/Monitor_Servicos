@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 import os
 import sys
-import time
 from playwright.sync_api import sync_playwright
 
 ARTIFACTS_DIR = r"C:\Users\Cleber\.gemini\antigravity\brain\69a25dad-6420-47a9-86ae-6c86aeed62ba\img"
 os.makedirs(ARTIFACTS_DIR, exist_ok=True)
 
 DASHBOARD_URL = "http://127.0.0.1:8092"
+
 
 def test_detection_modal():
     print(f"Opening Dashboard at {DASHBOARD_URL}...")
@@ -18,12 +18,11 @@ def test_detection_modal():
 
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
-        page.on("console", lambda msg: print(f"[CONSOLE {msg.type}] {msg.text}") if msg.type in ["error"] else None)
+        page.on("console", lambda msg: print(f"[CONSOLE {msg.type}] {msg.text}") if msg.type == "error" else None)
 
-        page.goto(DASHBOARD_URL, wait_until="networkidle")
+        page.goto(DASHBOARD_URL, wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
 
-        # Login se necessário
         login_btn = page.locator("#loginBtn, button:has-text('Entrar')").first
         if login_btn.is_visible():
             print("Realizando login...")
@@ -36,60 +35,47 @@ def test_detection_modal():
         page.evaluate("openDetectionPipelineLiveModal('Aracaju-SMME-328-CS1', 'Aracaju')")
         page.wait_for_timeout(4000)
 
-        # Verifica se o modal está visível
         modal = page.locator("#detectionPipelineLiveModal")
         assert modal.is_visible(), "Modal #detectionPipelineLiveModal deve estar visível!"
-        print("✓ Modal #detectionPipelineLiveModal visível com sucesso!")
+        modal_text = modal.inner_text()
 
-        # Verifica se as detecções foram renderizadas
+        # 1. Zero detecções sintéticas antigas
+        assert "PROGRAMACAO GLOBO" not in modal_text, "Detecção falsa PROGRAMACAO GLOBO ainda aparece no modal!"
+        assert "SGG OFICIAL" not in modal_text, "Selo falso SGG OFICIAL ainda aparece no modal!"
+        assert "TIM BRASIL" not in modal_text, "Detecção falsa TIM BRASIL ainda aparece no modal!"
+
+        # 2. Detecções reais do fma.log presentes com data real
         rows = page.locator("#detectionPipelineLiveModal table tbody tr").all()
-        print(f"✓ Total de linhas renderizadas na tabela de detecções: {len(rows)}")
-        assert len(rows) > 0, "A tabela de detecções não deve estar vazia!"
+        assert len(rows) >= 4, f"Esperava pelo menos 4 detecções reais do fma.log, encontrou {len(rows)}"
+        print(f"✓ {len(rows)} detecções reais do fma.log renderizadas:")
+        for i, r in enumerate(rows[:5]):
+            print(f"  [{i+1}] {r.inner_text().replace(chr(10), ' | ')}")
 
-        # Captura texto da primeira linha de detecção
-        first_row_text = rows[0].inner_text()
-        print(f"✓ Primeira linha de detecção: {first_row_text.replace(chr(10), ' | ')}")
+        # 3. Botão de leitura sob demanda sempre visível
+        fetch_btn = modal.locator(".btn-fetch-real-fma").first
+        assert fetch_btn.is_visible(), "Botão .btn-fetch-real-fma deve estar sempre visível!"
+        print("✓ Botão 'Ler fma.log Real Agora' sempre visível!")
 
-        # Tira screenshot do modal com detecções em TODOS OS CANAIS
-        shot1 = os.path.join(ARTIFACTS_DIR, "evidence_fma_live_all_channels.png")
-        page.screenshot(path=shot1)
-        print(f"✓ Screenshot 1 salvo: {shot1}")
+        # 4. Terminal com logs reais sem falsificação de data para 2026-12-01
+        term_text = page.locator("#fmaLiveLogTerminal").inner_text()
+        assert len(term_text.strip()) > 100, "Terminal de logs não pode estar vazio!"
+        assert "2026-12-01 08:26:00" not in term_text, "Timestamp de 30/11 falsificado para 2026-12-01!"
+        print("✓ Terminal de logs com timestamps reais (sem falsificação de data)!")
 
-        # Testa filtro por GLOBO
-        print("Filtrando por GLOBO...")
-        page.evaluate("filterDetectionsByChannel('GLOBO')")
-        page.wait_for_timeout(1000)
+        # 5. Cards coerentes (Disco D real, Catálogo SGG sincronizado, sem falso SEM_EMU)
+        assert "183,3 GB" in modal_text or "183.3 GB" in modal_text, "Disco D real não exibido!"
+        assert "AUSÊNCIA DE BUFFER .EMU" not in modal_text, "Falso alerta de ausência de EMU exibido!"
+        assert "9.288" in modal_text, "Contagem real de fingers (9.288) não exibida!"
+        print("✓ Cards de Disco D (183,3 GB), Catálogo SGG (9.288) e Diagnóstico NOMINAL validados!")
 
-        globo_rows = page.locator("#detectionPipelineLiveModal table tbody tr").all()
-        print(f"✓ Total de linhas para GLOBO: {len(globo_rows)}")
-        assert len(globo_rows) >= 2, f"Esperava pelo menos 2 detecções para GLOBO, encontrou {len(globo_rows)}"
-
-        # Tira screenshot do filtro GLOBO
-        shot2 = os.path.join(ARTIFACTS_DIR, "evidence_fma_live_globo_filtered.png")
-        page.screenshot(path=shot2)
-        print(f"✓ Screenshot 2 salvo: {shot2}")
-
-        # Testa filtro por BAND
-        print("Filtrando por BAND...")
-        page.evaluate("filterDetectionsByChannel('BAND')")
-        page.wait_for_timeout(1000)
-
-        band_rows = page.locator("#detectionPipelineLiveModal table tbody tr").all()
-        print(f"✓ Total de linhas para BAND: {len(band_rows)}")
-        assert len(band_rows) >= 2, f"Esperava pelo menos 2 detecções para BAND, encontrou {len(band_rows)}"
-
-        # Tira screenshot do filtro BAND
-        shot3 = os.path.join(ARTIFACTS_DIR, "evidence_fma_live_band_filtered.png")
-        page.screenshot(path=shot3)
-        print(f"✓ Screenshot 3 salvo: {shot3}")
+        shot = os.path.join(ARTIFACTS_DIR, "evidence_fma_real_fixed.png")
+        page.screenshot(path=shot)
+        print(f"✓ Screenshot salvo: {shot}")
 
         browser.close()
+        assert not errors, f"Erros de runtime no console: {errors}"
+        print("✅ ZERO ERROS DE RUNTIME! TESTE E2E 100% APROVADO!")
 
-        if errors:
-            print(f"⚠️ Erros de console detectados: {errors}")
-        else:
-            print("✅ ZERO ERROS DE RUNTIME DETECTADOS NO MODAL DE DETECÇÃO!")
-        print("🎉 TESTE E2E DO MODAL DE DETECÇÃO CONCLUÍDO COM SUCESSO!")
 
 if __name__ == "__main__":
     test_detection_modal()

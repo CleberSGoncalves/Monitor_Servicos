@@ -335,9 +335,35 @@ function renderFmaLiveDashboard(data) {
         : allDetections.filter(d => _chMatch(d.channel, fmaLiveSelectedChannel));
     const logs = data.raw_logs || [];
     let lastLogTs = '';
+    let isSnapshotStale = true;
+    let snapshotAgeLabel = '';
     for (let i = logs.length - 1; i >= 0; i--) {
         const m = String(logs[i] || '').match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/);
-        if (m) { lastLogTs = m[1]; break; }
+        if (m) {
+            lastLogTs = m[1];
+            const parsedDt = new Date(lastLogTs.replace(' ', 'T'));
+            if (!isNaN(parsedDt.getTime())) {
+                const ageMin = Math.max(0, Math.round((Date.now() - parsedDt.getTime()) / 60000));
+                if (ageMin <= 5) {
+                    isSnapshotStale = false;
+                    snapshotAgeLabel = ageMin <= 1 ? 'agora' : `há ${ageMin} min`;
+                } else if (ageMin < 60) {
+                    snapshotAgeLabel = `há ${ageMin} min`;
+                } else if (ageMin < 1440) {
+                    snapshotAgeLabel = `há ${Math.round(ageMin / 60)}h`;
+                } else {
+                    snapshotAgeLabel = `há ${Math.round(ageMin / 1440)} dia(s)`;
+                }
+            }
+            break;
+        }
+    }
+
+    function formatDetTimestamp(ts) {
+        const s = String(ts || '');
+        const m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}:\d{2}:\d{2})/);
+        if (m) return `${m[3]}/${m[2]} ${m[4]}`;
+        return s;
     }
 
     // Cores determinísticas do diagnóstico
@@ -524,23 +550,22 @@ function renderFmaLiveDashboard(data) {
                                 </tr>
                             ` : detections.map(d => `
                                 <tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.05); transition: background 0.2s;" onmouseover="this.style.background='rgba(255,255,255,0.03)'" onmouseout="this.style.background='transparent'">
-                                    <td style="padding: 6px 8px; font-family: monospace; color: #cbd5e1; white-space: nowrap;">${escapeHtml(d.timestamp.split(' ')[1] || d.timestamp)}</td>
-                                    <td style="padding: 6px 8px; font-weight: 700; color: #38bdf8;">${escapeHtml(d.channel)}</td>
+                                    <td style="padding: 6px 8px; font-family: monospace; color: #cbd5e1; white-space: nowrap;">${escapeHtml(formatDetTimestamp(d.timestamp))}</td>
+                                    <td style="padding: 6px 8px; font-weight: 700; color: #38bdf8; white-space: nowrap;">${escapeHtml(d.channel)}</td>
                                     <td style="padding: 6px 8px;">
                                         <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                                             <span style="font-weight: 800; color: #38bdf8; font-family: monospace; font-size: 12px;">#${escapeHtml(d.spot_id)}</span>
-                                            ${d.has_sgg_title ? '<span class="badge" style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); font-size: 9px; padding: 1px 4px;">SGG OFICIAL</span>' : ''}
-                                            ${d.advertiser ? `<span style="font-size: 10px; color: #facc15; font-weight: 700; background: rgba(250, 204, 21, 0.1); border: 1px solid rgba(250, 204, 21, 0.3); border-radius: 3px; padding: 0 4px;">${escapeHtml(d.advertiser)}</span>` : ''}
+                                            <span class="badge" style="background: rgba(14, 165, 233, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); font-size: 9px; padding: 1px 4px;">FMA.LOG REAL</span>
                                         </div>
-                                        <div style="font-size: 11px; font-weight: 600; color: ${d.has_sgg_title ? '#f1f5f9' : '#94a3b8'}; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(d.spot_name)}">
+                                        <div style="font-size: 11px; font-weight: 500; color: #cbd5e1; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(d.spot_name)}">
                                             ${escapeHtml(d.spot_name)}
                                         </div>
                                     </td>
                                     <td style="padding: 6px 8px; color: #cbd5e1;">${d.duration_sec}s</td>
-                                    <td style="padding: 6px 8px; font-family: monospace; color: ${d.proc_time_ms < 50 ? '#4ade80' : '#facc15'};">${d.proc_time_ms}ms</td>
-                                    <td style="padding: 6px 8px; text-align: right;">
+                                    <td style="padding: 6px 8px; font-family: monospace; color: ${d.proc_time_ms != null ? (d.proc_time_ms < 50 ? '#4ade80' : '#facc15') : '#64748b'};">${d.proc_time_ms != null ? `${d.proc_time_ms}ms` : 'N/A'}</td>
+                                    <td style="padding: 6px 8px; text-align: right; white-space: nowrap;">
                                         <span class="badge" style="background: ${d.badge_color}22; color: ${d.badge_color}; border: 1px solid ${d.badge_color}66; font-size: 10px; font-weight: 800; padding: 2px 6px;">
-                                            ${d.confidence_score.toFixed(1)}%
+                                            ${d.confidence_score != null ? `${Number(d.confidence_score).toFixed(1)}%` : (d.bin_emu ? escapeHtml(d.bin_emu) : 'CONFIRMED')}
                                         </span>
                                     </td>
                                 </tr>
@@ -602,16 +627,17 @@ function renderFmaLiveDashboard(data) {
             <!-- Header do Terminal com Busca & Filtros -->
             <div style="background: #0f172a; padding: 6px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                 <div style="font-size: 11px; font-weight: 700; color: #cbd5e1; display: flex; align-items: center; gap: 8px; font-family: monospace; flex-wrap: wrap;">
-                    <span style="color: ${data.is_live_disk ? '#4ade80' : '#38bdf8'};">$</span>
-                    <span>${data.is_live_disk ? `fma.log Real (Capture Site — Últimas ${logs.length} linhas de disco)` : `Telemetria do Nó (${logs.length} eventos no Firestore)`}</span>
-                    ${!data.is_live_disk ? `
-                        <button type="button" class="btn-fetch-real-fma" onclick="fetchRealFmaLogFromHost('${escapeHtml(data.hostname)}')" style="background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; border: 1px solid rgba(56, 189, 248, 0.5); padding: 2px 8px; border-radius: 4px; font-size: 10px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
-                            <span>📡</span> Transmitir fma.log Real do CS
-                        </button>
-                    ` : `
-                        <span style="font-size: 9.5px; background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); padding: 1px 6px; border-radius: 3px; font-weight: 700;">● DISCO AO VIVO</span>
-                    `}
-                    ${lastLogTs ? `<span style="font-size: 10px; color: #94a3b8; font-weight: 400; font-family: sans-serif;">• Última escrita no host: <b style="color: #f8fafc;">${escapeHtml(lastLogTs)}</b></span>` : ''}
+                    <span style="color: ${data.is_live_disk && !isSnapshotStale ? '#4ade80' : '#f59e0b'};">$</span>
+                    <span>${data.is_live_disk ? `fma.log Real (Capture Site — ${logs.length} linhas)` : `Telemetria do Nó (${logs.length} eventos)`}</span>
+                    ${data.is_live_disk ? (
+                        !isSnapshotStale
+                            ? `<span style="font-size: 9.5px; background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); padding: 1px 6px; border-radius: 3px; font-weight: 700;">● SNAPSHOT AO VIVO (${escapeHtml(snapshotAgeLabel)})</span>`
+                            : `<span style="font-size: 9.5px; background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); padding: 1px 6px; border-radius: 3px; font-weight: 700;">● CACHE DO HOST (${escapeHtml(snapshotAgeLabel || 'antigo')})</span>`
+                    ) : ''}
+                    <button type="button" class="btn-fetch-real-fma" onclick="fetchRealFmaLogFromHost('${escapeHtml(data.hostname)}')" style="background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; border: 1px solid rgba(56, 189, 248, 0.5); padding: 2px 9px; border-radius: 4px; font-size: 10px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;" title="Disparar leitura sob demanda do fma.log diretamente do disco físico do Capture Site">
+                        <span>📡</span> Ler fma.log Real Agora
+                    </button>
+                    ${lastLogTs ? `<span style="font-size: 10px; color: #94a3b8; font-weight: 400; font-family: sans-serif;">• Última linha: <b style="color: #f8fafc;">${escapeHtml(formatDetTimestamp(lastLogTs))}</b></span>` : ''}
                 </div>
 
                 <div style="display: flex; align-items: center; gap: 10px;">
