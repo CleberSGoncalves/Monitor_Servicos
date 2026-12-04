@@ -64,15 +64,18 @@ def _decrypt_embedded_token() -> str:
 
 def get_token() -> str:
     """Obtém token do ambiente, arquivo local ignorado pelo git ou credencial cifrada padrão."""
+    emb = _decrypt_embedded_token()
     tok = os.getenv("GITHUB_TOKEN", "").strip()
-    if not tok and TOKEN_FILE.exists():
+    if tok and not (GITHUB_REPO.lower().startswith("kimsuportecaptacao/") and tok.startswith("gho_")):
+        return tok
+    if TOKEN_FILE.exists():
         try:
-            tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            t = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if t and not (GITHUB_REPO.lower().startswith("kimsuportecaptacao/") and t.startswith("gho_")):
+                return t
         except Exception:
             pass
-    if not tok:
-        tok = _decrypt_embedded_token()
-    return tok
+    return emb
 
 
 def get_auth_headers() -> Dict[str, str]:
