@@ -94,7 +94,7 @@ Sempre que alterar qualquer arquivo em `WinServiceFleetAgent/`:
 # 2. Publicar Agente Single-File em Release
 dotnet publish WinServiceFleetAgent/WinServiceFleetAgent.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish/agent_v1.0.16.0
 
-# 3. Gerar pacote ZIP para o GitHub Releases (CleberSGoncalves/DNA.MonitorServiceSVC)
+# 3. Gerar pacote ZIP para o GitHub Releases (kimsuportecaptacao/DNA.MonitorServiceSVC)
 # 4. Homologar em 5 Praças Piloto na Aba Frota antes de despachar para as demais
 ```
 

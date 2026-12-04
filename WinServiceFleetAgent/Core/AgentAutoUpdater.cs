@@ -96,7 +96,7 @@ namespace WinServiceFleetAgent.Core
                 }
                 else // Padrão: GitHub Releases
                 {
-                    string repo = !string.IsNullOrWhiteSpace(config.GitHubRepo) ? config.GitHubRepo : "CleberSGoncalves/DNA.MonitorServiceSVC";
+                    string repo = !string.IsNullOrWhiteSpace(config.GitHubRepo) ? config.GitHubRepo : "kimsuportecaptacao/DNA.MonitorServiceSVC";
                     string? latestRelease = await GitHubDownloader.GetLatestReleaseVersionAsync(repo, githubToken);
                     if (!string.IsNullOrWhiteSpace(latestRelease))
                     {
@@ -186,7 +186,7 @@ namespace WinServiceFleetAgent.Core
                 }
                 else // GitHub Releases
                 {
-                    string repo = !string.IsNullOrWhiteSpace(config.GitHubRepo) ? config.GitHubRepo : "CleberSGoncalves/DNA.MonitorServiceSVC";
+                    string repo = !string.IsNullOrWhiteSpace(config.GitHubRepo) ? config.GitHubRepo : "kimsuportecaptacao/DNA.MonitorServiceSVC";
                     await GitHubDownloader.DownloadAndExtractReleaseAsync(repo, checkResult.LatestVersion, githubToken, stagingFolder);
                 }
 

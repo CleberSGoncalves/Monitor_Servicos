@@ -4,7 +4,7 @@ REM IMPORTANTE: Executar este script como Administrador!
 
 cd /d "%~dp0"
 set SERVICE_NAME=DNA.MonitorServiceSVC
-set GITHUB_REPO=CleberSGoncalves/DNA.MonitorServiceSVC
+set GITHUB_REPO=kimsuportecaptacao/DNA.MonitorServiceSVC
 set SERVICE_STOPPED=0
 
 echo ========================================================

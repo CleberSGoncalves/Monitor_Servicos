@@ -20,11 +20,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT_DIR / "version.json"
 TOKEN_FILE = ROOT_DIR / "github_token.txt"
 
-GITHUB_REPO = "CleberSGoncalves/Monitor_Servicos"
+GITHUB_REPO = "kimsuportecaptacao/Monitor_Servicos"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/commits/main"
 GITHUB_ZIPBALL_URL = f"https://api.github.com/repos/{GITHUB_REPO}/zipball/main"
 
-DEFAULT_VERSION = "v3.9.61"
+RAW_UPDATER_GH_TOKEN = "ENC:1f2h+fijmDDiCjECW9J1Xar+G5SLnK2GhKYpJhnIoO2wg1cRFwKECoezw8upJVGk2soSimBXE4dD5I3zRy8Krg=="
+
+DEFAULT_VERSION = "v3.9.113"
 
 SUBPROCESS_FLAGS = 0
 if sys.platform == "win32":
@@ -43,14 +45,33 @@ def get_ssl_context() -> ssl.SSLContext:
         return ctx
 
 
+def _decrypt_embedded_token() -> str:
+    try:
+        if not RAW_UPDATER_GH_TOKEN.startswith("ENC:"):
+            return ""
+        import base64
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.backends import default_backend
+        raw_bytes = base64.b64decode(RAW_UPDATER_GH_TOKEN[4:])
+        key = b"DNA_MONITOR_FLEET_SEC_2026_ADGBL"
+        cipher = Cipher(algorithms.AES(key), modes.CBC(raw_bytes[:16]), backend=default_backend())
+        dec = cipher.decryptor()
+        out = dec.update(raw_bytes[16:]) + dec.finalize()
+        return out[:-out[-1]].decode("utf-8")
+    except Exception:
+        return ""
+
+
 def get_token() -> str:
-    """Obtém token do ambiente ou arquivo ignorado pelo git."""
+    """Obtém token do ambiente, arquivo local ignorado pelo git ou credencial cifrada padrão."""
     tok = os.getenv("GITHUB_TOKEN", "").strip()
     if not tok and TOKEN_FILE.exists():
         try:
             tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
         except Exception:
             pass
+    if not tok:
+        tok = _decrypt_embedded_token()
     return tok
 
 
@@ -198,9 +219,11 @@ def apply_update() -> Dict[str, Any]:
     # 1. Tentativa via Git se repositório .git existir
     if git_bin and (ROOT_DIR / ".git").exists():
         try:
-            print("[Updater] Executando git fetch origin main...")
+            tok = get_token()
+            remote_target = f"https://x-access-token:{tok}@github.com/{GITHUB_REPO}.git" if tok else "origin"
+            print("[Updater] Executando git fetch main...")
             fetch_res = subprocess.run(
-                ["git", "fetch", "origin", "main"],
+                ["git", "fetch", remote_target, "main"],
                 cwd=str(ROOT_DIR),
                 capture_output=True,
                 text=True,
@@ -209,9 +232,9 @@ def apply_update() -> Dict[str, Any]:
                 creationflags=SUBPROCESS_FLAGS
             )
             if fetch_res.returncode == 0:
-                print("[Updater] Executando git reset --hard origin/main...")
+                print("[Updater] Executando git reset --hard FETCH_HEAD...")
                 res = subprocess.run(
-                    ["git", "reset", "--hard", "origin/main"],
+                    ["git", "reset", "--hard", "FETCH_HEAD"],
                     cwd=str(ROOT_DIR),
                     capture_output=True,
                     text=True,

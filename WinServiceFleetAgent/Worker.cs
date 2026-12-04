@@ -59,7 +59,7 @@ namespace WinServiceFleetAgent
                 Enabled = bool.TryParse(_configuration["AutoUpdate:Enabled"], out bool auEnabled) ? auEnabled : true,
                 CheckIntervalMinutes = int.TryParse(_configuration["AutoUpdate:CheckIntervalMinutes"], out int auInterval) ? auInterval : 60,
                 Source = _configuration["AutoUpdate:Source"] ?? "GitHub",
-                GitHubRepo = _configuration["AutoUpdate:GitHubRepo"] ?? "CleberSGoncalves/DNA.MonitorServiceSVC",
+                GitHubRepo = _configuration["AutoUpdate:GitHubRepo"] ?? "kimsuportecaptacao/DNA.MonitorServiceSVC",
                 EndpointUrl = _configuration["AutoUpdate:EndpointUrl"] ?? string.Empty,
                 FileSharePath = _configuration["AutoUpdate:FileSharePath"] ?? string.Empty,
                 CompareMethod = _configuration["AutoUpdate:CompareMethod"] ?? "Version",

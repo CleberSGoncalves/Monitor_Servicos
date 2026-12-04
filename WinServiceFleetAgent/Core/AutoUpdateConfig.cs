@@ -7,7 +7,7 @@ namespace WinServiceFleetAgent.Core
         public bool Enabled { get; set; } = true;
         public int CheckIntervalMinutes { get; set; } = 60;
         public string Source { get; set; } = "GitHub"; // "GitHub", "HttpEndpoint", "FileShare"
-        public string GitHubRepo { get; set; } = "CleberSGoncalves/DNA.MonitorServiceSVC";
+        public string GitHubRepo { get; set; } = "kimsuportecaptacao/DNA.MonitorServiceSVC";
         public string EndpointUrl { get; set; } = string.Empty;
         public string FileSharePath { get; set; } = string.Empty;
         public string CompareMethod { get; set; } = "Version"; // "Version", "Hash", "VersionOrHash"

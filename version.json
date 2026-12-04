@@ -1,8 +1,8 @@
 {
-  "version": "3.9.112",
+  "version": "3.9.113",
   "agent_version": "1.0.21.6",
   "commit_sha": "auto",
-  "updated_at": "2026-11-25T09:40:00.000000",
-  "description": "v3.9.112 - Correção do roteamento do Inventário CS e desativação estrita de Auto-Healing em manutenção/ATRIA fechado.",
-  "release_notes": "v3.9.112: 1. Correção do Inventário CS: roteamento da aba 'fleet-inventory' integrado ao '#tab-fleet' e subtab '#fleetSubtabInventoryContainer' com carga imediata de matriz executiva. 2. Blindagem de Manutenção no Capture Site: desativação incondicional de auto-restart do Atria Capture (GUI) pelo Auto-Healing. 3. Suspensão total de Auto-Healing de qualquer serviço no Capture Site quando ATRIA estiver fechado (técnicos realizando manutenção ou teste isolado). 4. Detecção e respeito estrito a travas de manutenção locais e modo manutenção da praça no servidor e agente."
+  "updated_at": "2026-12-04T14:55:00.000000",
+  "description": "v3.9.113 - Migração oficial do repositório, updater privado e referências CS Fleet para a conta corporativa kimsuportecaptacao.",
+  "release_notes": "v3.9.113: 1. Migração oficial do repositório central Monitor_Servicos e fallbacks *SVC para kimsuportecaptacao (privado). 2. dashboard/updater.py autenticado com suporte nativo a repositório privado via token cifrado/GitHub API."
 }

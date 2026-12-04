@@ -3,7 +3,7 @@ import subprocess, sys
 print("=== TESTE REAL DE DOWNLOAD E EXECUCAO DO SCRIPT DO GITHUB ===")
 
 # 1. Baixa o script diretamente da URL publica que as pracas acessam
-url = "https://raw.githubusercontent.com/CleberSGoncalves/Monitor_Servicos/main/WinServiceFleetAgent/Scripts/bootstrap_update.ps1"
+url = "https://raw.githubusercontent.com/kimsuportecaptacao/Monitor_Servicos/main/WinServiceFleetAgent/Scripts/bootstrap_update.ps1"
 print(f"1. Baixando de: {url}")
 
 ps_code = f"""

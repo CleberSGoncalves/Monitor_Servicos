@@ -2,7 +2,7 @@
 title Publicador Automático de Serviços para GitHub (.NET)
 cd /d "%~dp0"
 
-set GITHUB_ORG=CleberSGoncalves
+set GITHUB_ORG=kimsuportecaptacao
 set GITHUB_TOKEN=
 
 if exist "github_token.txt" (

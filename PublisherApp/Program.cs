@@ -80,7 +80,7 @@ namespace PublisherApp
 
                 // 1. Obter Token implícito por argumento, arquivo local github_token.txt ou variável de ambiente
                 string token = args.Length > 0 ? args[0] : string.Empty;
-                string orgName = args.Length > 1 && !string.IsNullOrWhiteSpace(args[1]) ? args[1] : "CleberSGoncalves";
+                string orgName = args.Length > 1 && !string.IsNullOrWhiteSpace(args[1]) ? args[1] : "kimsuportecaptacao";
 
                 if (string.IsNullOrWhiteSpace(token))
                 {
