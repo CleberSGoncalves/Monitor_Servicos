@@ -233,12 +233,20 @@ async function onSignalsPracaChanged() {
         if (resp.ok) {
             const resData = await resp.json();
             if (Array.isArray(resData) && resData.length > 0) {
-                // Eliminar canais fantasmas (tuner -1 com 0% sinal)
-                channels = resData.filter(c => !(
-                    (c.tuner_id === -1 || c.tuner_id === "-1" || c.tuner_id === null) &&
-                    (c.qualidade_sinal === 0 || c.qualidade_sinal === null || c.qualidade_sinal === "0%") &&
-                    (c.forca_sinal === 0 || c.forca_sinal === null || c.forca_sinal === "0%")
-                ));
+                // Eliminar apenas placeholders RF não alocados (-1 com zero sinal), preservando Streaming/UDP e canais ativos
+                channels = resData.filter(c => {
+                    const noTuner = (c.tuner_id === -1 || c.tuner_id === "-1" || c.tuner_id === null || c.tuner_id === undefined);
+                    const noQual = (c.qualidade_sinal === 0 || c.qualidade_sinal === null || c.qualidade_sinal === undefined || c.qualidade_sinal === "0" || c.qualidade_sinal === "0%");
+                    const noForca = (c.forca_sinal === 0 || c.forca_sinal === null || c.forca_sinal === undefined || c.forca_sinal === "0" || c.forca_sinal === "0%");
+                    if (!(noTuner && noQual && noForca)) return true;
+                    const meio = String(c.meio || "").toLowerCase();
+                    const urlS = String(c.url_streaming || c.url_stream || "").toLowerCase();
+                    const mp4 = String(c.gravando_mp4 || "").toLowerCase();
+                    const tun = String(c.status_tuner || "").toLowerCase();
+                    if (meio.includes("stream") || meio.includes("udp") || meio.includes("ip") || /^(udp|https?|rtsp):\/\//.test(urlS)) return true;
+                    if (mp4.includes("sim") || mp4.includes("gravando") || mp4.includes("asf") || tun.includes("working") || tun.includes("connecting") || tun.includes("connected")) return true;
+                    return false;
+                });
             }
         }
     } catch (err) {
@@ -250,6 +258,8 @@ async function onSignalsPracaChanged() {
     if (channels.length === 0) {
         if (csSelect) csSelect.innerHTML = "<option value='1'>CS 1 (Principal)</option>";
         canalSelect.innerHTML = "<option value=''>Nenhum canal sintonizado no nó</option>";
+        const stalePill = document.getElementById("signalsCsTopologyNotice");
+        if (stalePill) stalePill.innerHTML = "";
         if (typeof updateSignalsKPIs === "function") {
             updateSignalsKPIs({ avg_qualidade: null, avg_forca: null, stability_index_pct: null, lock_drops_count: null });
         }

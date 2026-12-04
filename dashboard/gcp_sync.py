@@ -1224,7 +1224,7 @@ def merge_firestore_hosts_into_cache(
             name = _channel_display_name(item)
             if not name:
                 continue
-            key = _norm_channel_name(name)
+            key = (_norm_channel_name(name), str(item.get("meio") or "").strip().lower())
             if key in used_keys:
                 continue
             used_keys.add(key)
@@ -1350,8 +1350,9 @@ def merge_firestore_hosts_into_cache(
                     for item in ch_arr:
                         if isinstance(item, dict):
                             c_name = str(item.get("canal") or item.get("veiculo") or "").strip().lower()
+                            c_meio = str(item.get("meio") or "").strip().lower()
                             if c_name:
-                                c_map[c_name] = item
+                                c_map[f"{c_name}||{c_meio}"] = item
                     if c_map:
                         parsed_channels_by_praca_cs[(p_norm, cs_int)] = c_map
             except Exception:
@@ -1685,12 +1686,15 @@ def merge_firestore_hosts_into_cache(
             keep_indices = [
                 idx for idx, c in enumerate(channels_list)
                 if _norm_praca(c.get("cidade") or c.get("praca") or "") == p_c
-                and _norm_cs(c.get("cs") or 1) == cs_c
+                and _norm_cs(c.get("cs") or c.get("id_cs") or 1) == cs_c
             ]
-            if not keep_indices:
-                continue
-            host_name = str(channels_list[keep_indices[0]].get("hostname") or channels_list[keep_indices[0]].get("host") or "")
-            praca_label = str(channels_list[keep_indices[0]].get("cidade") or channels_list[keep_indices[0]].get("praca") or "")
+            if keep_indices:
+                host_name = str(channels_list[keep_indices[0]].get("hostname") or channels_list[keep_indices[0]].get("host") or "")
+                praca_label = str(channels_list[keep_indices[0]].get("cidade") or channels_list[keep_indices[0]].get("praca") or "")
+            else:
+                doc_ref = praca_cs_doc_map.get(pcs_key) or {}
+                host_name = str(doc_ref.get("hostname") or doc_ref.get("raw_hostname") or "")
+                praca_label = str(doc_ref.get("praca") or p_c.title())
             rebuilt = _rebuild_channels_from_firestore(
                 praca_label, cs_c, host_name,
                 list(parsed_channels_by_praca_cs[pcs_key].values()),

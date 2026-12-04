@@ -1855,15 +1855,23 @@ async def get_channels(country: Optional[str] = None, city: Optional[str] = None
     else:
         channels = [c for c in channels if (c.get("canal") or c.get("nome_canal"))]
     
-    # Eliminar canais fantasmas / tuners não alocados (-1) com zero sinal
-    channels = [
-        c for c in channels
-        if not (
-            c.get("tuner_id") in [-1, "-1"]
-            and (c.get("qualidade_sinal") in [0, 0.0, None, "0", "0%"])
-            and (c.get("forca_sinal") in [0, 0.0, None, "0", "0%"])
-        )
-    ]
+    # Eliminar apenas placeholders RF não alocados (-1 com zero sinal), preservando canais Streaming/UDP e canais em gravação
+    def _is_phantom_unallocated(c: dict) -> bool:
+        if c.get("tuner_id") not in [-1, "-1", None]:
+            return False
+        if (c.get("qualidade_sinal") not in [0, 0.0, None, "0", "0%"]) or (c.get("forca_sinal") not in [0, 0.0, None, "0", "0%"]):
+            return False
+        meio_l = str(c.get("meio") or "").lower()
+        url_s = str(c.get("url_streaming") or c.get("url_stream") or "").lower()
+        mp4_l = str(c.get("gravando_mp4") or "").lower()
+        tun_l = str(c.get("status_tuner") or "").lower()
+        if any(k in meio_l for k in ("stream", "udp", "ip", "http", "rtsp")) or url_s.startswith(("udp://", "http://", "https://", "rtsp://")):
+            return False
+        if any(k in mp4_l for k in ("sim", "gravando", "asf", "rest")) or any(k in tun_l for k in ("working", "connecting", "connected")):
+            return False
+        return True
+
+    channels = [c for c in channels if not _is_phantom_unallocated(c)]
     if outage_only:
         channels = [c for c in channels if c.get("has_outage")]
         

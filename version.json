@@ -1,8 +1,8 @@
 {
-  "version": "3.9.113",
+  "version": "3.9.114",
   "agent_version": "1.0.21.6",
   "commit_sha": "auto",
-  "updated_at": "2026-12-04T14:55:00.000000",
-  "description": "v3.9.113 - Migração oficial do repositório, updater privado e referências CS Fleet para a conta corporativa kimsuportecaptacao.",
-  "release_notes": "v3.9.113: 1. Migração oficial do repositório central Monitor_Servicos e fallbacks *SVC para kimsuportecaptacao (privado). 2. dashboard/updater.py autenticado com suporte nativo a repositório privado via token cifrado/GitHub API."
+  "updated_at": "2026-12-04T16:53:00.000000",
+  "description": "v3.9.114 - Correção definitiva da visibilidade de nós Multi-CS e canais Streaming(UDP) (ex: Governador Valadares CS02).",
+  "release_notes": "v3.9.114: 1. Corrigido gcp_sync.py para não sobrescrever canais RF (Digital Terrestre) por canais Streaming(UDP) de mesmo nome e para sempre incorporar canais de nós CS02/CS03 que ainda não existiam no cache base. 2. Corrigido filtro de canais em /api/fleet/channels e signals_analysis.js para preservar canais Streaming(UDP) e em gravação mesmo com tuner_id = -1 e sinal RF 0%. 3. Limpeza da badge de topologia quando uma praça retorna 0 canais."
 }
